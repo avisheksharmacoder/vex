@@ -43,9 +43,9 @@ This document tracks the verified state of the repository as of **2026-12-01** a
 1. **Free-Threaded & Table-Level OCC Stress (`tests/test_tsan_313t_torture.py`):**
    * On CPython `3.14.7` (`gil_disabled=0`), `test_tsan_313t_torture.py` ran without thread/data errors (`errors == []`) but failed `assert stats["tx_commits"] > 0` (`0 == tx_commits`) because V2 `vx_db_tx_has_write_conflict()` checks OCC conflicts at **table granularity** while `churn_worker` continuously mutates the same `acct` table across 4 tight threads.
    * Free-threaded (`3.14t`/`3.15t`) interpreter testing, `mypy --strict`, `pyright`, macOS ARM64/x64, and Windows MSVC SEH builds are not present on the local Linux host and remain gated by CI runners.
-2. **V1-Era Fuzzers & Legacy Python Suites:**
+2. **V1-Era Fuzzers & Studio Test:**
    * [fuzz/fuzz_parser.c](../fuzz/fuzz_parser.c) and [fuzz/fuzz_wal.c](../fuzz/fuzz_wal.c) still reference removed V1 C symbols (`vx_parse`, `vx_wal_rec_t`) and have not been ported to `vx_parser_parse_and_bind()` / `vx_wal_read_next_frame()`.
-   * Legacy V1 Python test suites ([tests/test_cli.py](../tests/test_cli.py), [tests/test_gui.py](../tests/test_gui.py), [tests/test_m6_python.py](../tests/test_m6_python.py), [tests/test_m7_p0.py](../tests/test_m7_p0.py), [tests/test_m9_release.py](../tests/test_m9_release.py), [tests/test_m10_audit.py](../tests/test_m10_audit.py)) still assert V1-only formats/metrics (`app.wal.snap`, `PLAN:`, `logs_emitted`, `dead_rows`, bounded `seq[1:3] = ...` slice mutations) rather than V2 behavior.
+   * [tests/test_gui.py](../tests/test_gui.py) still asserts some V1-era stats/storage metrics (`session.wal.snap`, `logs_emitted`) and is deferred until Studio/VQL updates. (Unused dead V1 headers/modules `include/`, `src/vx_{spsc,log,wmesh,snap}.c`, `src/vx_internal.h`, and `tests/test_m*` / `tests/test_cli.py` have been removed.)
 3. **Priority 2 Backlog ([docs/vql_simplification.md](../docs/vql_simplification.md)):**
    * Optional VQL syntax cleanup (consolidating overloaded punctuation `&`/`+`/`++`, `[...]`, `{...}`, `:`, `|=`, `-=`) remains deferred backlog.
 
