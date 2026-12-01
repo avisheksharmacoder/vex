@@ -43,8 +43,26 @@ typedef struct vx_chunk {
 
 /* COW delmap helpers */
 vx_delmap_t *vx_delmap_create(uint32_t nrows);
+vx_delmap_t *vx_delmap_from_bits(uint64_t generation, uint32_t nrows,
+                                 uint32_t live_count, const uint64_t *bits);
 vx_delmap_t *vx_delmap_clone_and_set(const vx_delmap_t *src, uint32_t row_idx);
 uint32_t     vx_delmap_live_sel(const vx_delmap_t *dm, uint32_t nrows, uint32_t *out_sel);
+
+/* V2 COW Hot Chunk constructors & accessors (implemented in vx_chunk.c) */
+#define VX_HOT_CHUNK_TAIL_CAP 1024u
+
+vx_status_t vx_chunk_cow_append_rows(const vx_chunk_t *src, uint64_t chunk_id,
+                                     uint64_t row_id_base, uint32_t ncols,
+                                     const vx_type_t *col_types,
+                                     const vx_val_t *rows_vals, uint32_t n_new_rows,
+                                     vx_chunk_t **out_chunk, size_t *out_hot_bytes);
+
+vx_status_t vx_chunk_cow_append_row(const vx_chunk_t *src, uint64_t chunk_id,
+                                    uint64_t row_id_base, uint32_t ncols,
+                                    const vx_type_t *col_types, const vx_val_t *vals,
+                                    vx_chunk_t **out_chunk, size_t *out_hot_bytes);
+
+size_t      vx_chunk_hot_bytes_estimate(const vx_chunk_t *ch);
 
 static inline bool vx_del_is_deleted(const vx_delmap_t *dm, uint32_t row_idx) {
     if (!dm) return false;

@@ -1,13 +1,16 @@
 #pragma once
+#include "vx_platform_win32.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 #if defined(VEX_ENABLE_FAILPOINTS) && VEX_ENABLE_FAILPOINTS
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <pthread.h>
 #include <unistd.h>
+#endif
 
 typedef struct vx_fp_cfg {
     const char      *target_name;

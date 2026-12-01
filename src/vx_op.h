@@ -98,12 +98,15 @@ typedef struct vx_pipeline {
     vx_op_t     *ops;
     uint32_t     n_ops;
     vx_sink_t    sink;
+    uint32_t     max_workers; /* 0 = full pool concurrency; 1 = strict serial order-preserving */
 } vx_pipeline_t;
 
 /* Standard pipeline operator vtables */
 extern const vx_source_vtbl_t VX_SOURCE_TABLE_SCAN;
+extern const vx_source_vtbl_t VX_SOURCE_HASH_AGG_SCAN;
 extern const vx_op_vtbl_t     VX_OP_FILTER;
 extern const vx_op_vtbl_t     VX_OP_PROJECT;
+extern const vx_op_vtbl_t     VX_OP_SLICE;
 
 /* Executes pipeline across vx_pool_t (falls back to caller thread on trylock contention) */
 vx_status_t vx_pipeline_execute(const vx_pipeline_t *pipe, vx_pool_t *pool,

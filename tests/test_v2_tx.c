@@ -20,7 +20,14 @@
 #include "vx_owner.h"
 #include "vx_manifest.h"
 #include "vx_tx.h"
+#include "vx_wal.h"
 #include "vx_failpoint.h"
+
+static void setup_wal_dir(const char *dir) {
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s", dir, dir);
+    assert(system(cmd) == 0);
+}
 
 /* ============================================================================
  * Mock Catalog & DB Fixtures
@@ -342,14 +349,14 @@ static void test_tx_lifecycle(void) {
     mock_db_t db;
     setup_mock_db(&db, 0);
 
-    const char *wal_path = "/tmp/test_v2_wal_lifecycle.wal";
-    unlink(wal_path);
-    int wal_fd = open(wal_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    assert(wal_fd >= 0);
+    const char *wal_dir = "/tmp/test_v2_wal_lifecycle_dir";
+    setup_wal_dir(wal_dir);
+    vx_wal_mgr_t *wal = NULL;
+    assert(vx_wal_mgr_open_and_recover(wal_dir, 0ULL, 0ULL, false, NULL, NULL, &wal, NULL) == VX_OK);
 
     /* 1. Read-only transaction */
     vx_tx_t *tx_ro = NULL;
-    vx_status_t st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal_fd, false, 1, &tx_ro);
+    vx_status_t st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal, 1, &tx_ro);
     assert(st == VX_OK && tx_ro);
 
     vx_owner_t *ro_snap = vx_tx_get_read_catalog(tx_ro, (1ULL << 0));
@@ -366,7 +373,7 @@ static void test_tx_lifecycle(void) {
 
     /* 2. Mutating transaction with Rollback */
     vx_tx_t *tx_rb = NULL;
-    st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal_fd, false, 2, &tx_rb);
+    st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal, 2, &tx_rb);
     assert(st == VX_OK && tx_rb);
 
     mock_mutation_payload_t m1 = { .table_id = 0, .delta_bal = 100 };
@@ -394,7 +401,7 @@ static void test_tx_lifecycle(void) {
 
     /* 3. Mutating transaction with Commit */
     vx_tx_t *tx_c = NULL;
-    st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal_fd, false, 3, &tx_c);
+    st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal, 3, &tx_c);
     assert(st == VX_OK && tx_c);
 
     mock_mutation_payload_t m2 = { .table_id = 0, .delta_bal = 250 };
@@ -415,8 +422,7 @@ static void test_tx_lifecycle(void) {
     assert(pub->tables[1].row_count == 1 && pub->tables[1].balance_sum == 500);
 
     vx_tx_destroy(tx_c);
-    close(wal_fd);
-    unlink(wal_path);
+    assert(vx_wal_mgr_close(wal) == VX_OK);
     teardown_mock_db(&db);
 }
 
@@ -429,14 +435,14 @@ static void test_tx_rebase_on_flush(void) {
     mock_db_t db;
     setup_mock_db(&db, 0);
 
-    const char *wal_path = "/tmp/test_v2_wal_rebase.wal";
-    unlink(wal_path);
-    int wal_fd = open(wal_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    assert(wal_fd >= 0);
+    const char *wal_dir = "/tmp/test_v2_wal_rebase_dir";
+    setup_wal_dir(wal_dir);
+    vx_wal_mgr_t *wal = NULL;
+    assert(vx_wal_mgr_open_and_recover(wal_dir, 0ULL, 0ULL, false, NULL, NULL, &wal, NULL) == VX_OK);
 
     /* TX begins on base catalog version 1 */
     vx_tx_t *tx = NULL;
-    vx_status_t st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal_fd, false, 10, &tx);
+    vx_status_t st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal, 10, &tx);
     assert(st == VX_OK && tx);
 
     mock_mutation_payload_t mut = { .table_id = 0, .delta_bal = 75 };
@@ -464,8 +470,7 @@ static void test_tx_rebase_on_flush(void) {
     assert(cur_pub->tables[0].balance_sum == 75);
 
     vx_tx_destroy(tx);
-    close(wal_fd);
-    unlink(wal_path);
+    assert(vx_wal_mgr_close(wal) == VX_OK);
     teardown_mock_db(&db);
 }
 
@@ -478,14 +483,14 @@ static void test_tx_conflict_detection(void) {
     mock_db_t db;
     setup_mock_db(&db, 0);
 
-    const char *wal_path = "/tmp/test_v2_wal_conflict.wal";
-    unlink(wal_path);
-    int wal_fd = open(wal_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    assert(wal_fd >= 0);
+    const char *wal_dir = "/tmp/test_v2_wal_conflict_dir";
+    setup_wal_dir(wal_dir);
+    vx_wal_mgr_t *wal = NULL;
+    assert(vx_wal_mgr_open_and_recover(wal_dir, 0ULL, 0ULL, false, NULL, NULL, &wal, NULL) == VX_OK);
 
     /* TX1 begins */
     vx_tx_t *tx1 = NULL;
-    vx_status_t st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal_fd, false, 100, &tx1);
+    vx_status_t st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal, 100, &tx1);
     assert(st == VX_OK);
 
     /* TX1 reads table 0 */
@@ -508,8 +513,7 @@ static void test_tx_conflict_detection(void) {
     assert(tx1->state == VX_TX_ABORTED);
 
     vx_tx_destroy(tx1);
-    close(wal_fd);
-    unlink(wal_path);
+    assert(vx_wal_mgr_close(wal) == VX_OK);
     teardown_mock_db(&db);
 }
 
@@ -522,14 +526,14 @@ static void test_tx_backpressure(void) {
     mock_db_t db;
     setup_mock_db(&db, 100); /* Limit = 100 B hot memory */
 
-    const char *wal_path = "/tmp/test_v2_wal_memlim.wal";
-    unlink(wal_path);
-    int wal_fd = open(wal_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    assert(wal_fd >= 0);
+    const char *wal_dir = "/tmp/test_v2_wal_memlim_dir";
+    setup_wal_dir(wal_dir);
+    vx_wal_mgr_t *wal = NULL;
+    assert(vx_wal_mgr_open_and_recover(wal_dir, 0ULL, 0ULL, false, NULL, NULL, &wal, NULL) == VX_OK);
 
     /* TX begins and stages 2 mutations (each adds 64B -> total 128B > limit 100B) */
     vx_tx_t *tx = NULL;
-    vx_status_t st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal_fd, false, 200, &tx);
+    vx_status_t st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal, 200, &tx);
     assert(st == VX_OK);
 
     mock_mutation_payload_t m = { .table_id = 0, .delta_bal = 10 };
@@ -547,28 +551,33 @@ static void test_tx_backpressure(void) {
     assert(db.hot_bytes == 0); /* Quota not leaked */
 
     vx_tx_destroy(tx);
-    close(wal_fd);
-    unlink(wal_path);
+    assert(vx_wal_mgr_close(wal) == VX_OK);
     teardown_mock_db(&db);
 }
 
 /* ============================================================================
  * 6. Test Atomic Batch Replay in Crash Recovery (vx_tx_replay_batch)
  * ============================================================================ */
+static vx_status_t test_tx_recovery_apply_cb(void *ctx, const vx_wal_frame_t *frame) {
+    assert(frame->op_type == VX_WAL_OP_TX_BATCH);
+    assert(frame->lsn == 11);
+    return vx_tx_replay_batch(ctx, &g_mock_ops, frame);
+}
+
 static void test_tx_batch_recovery_replay(void) {
     printf("[6/7] Testing atomic WAL batch recovery replay...\n");
 
     mock_db_t db;
     setup_mock_db(&db, 0);
 
-    const char *wal_path = "/tmp/test_v2_wal_recovery.wal";
-    unlink(wal_path);
-    int wal_fd = open(wal_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    assert(wal_fd >= 0);
+    const char *wal_dir = "/tmp/test_v2_wal_recovery_dir";
+    setup_wal_dir(wal_dir);
+    vx_wal_mgr_t *wal = NULL;
+    assert(vx_wal_mgr_open_and_recover(wal_dir, 0ULL, 0ULL, true, NULL, NULL, &wal, NULL) == VX_OK);
 
     /* Commit a TX batch with 3 operations */
     vx_tx_t *tx = NULL;
-    vx_status_t st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal_fd, true, 300, &tx);
+    vx_status_t st = vx_tx_begin(&db, &g_mock_ops, &db.write_mu, wal, 300, &tx);
     assert(st == VX_OK);
 
     mock_mutation_payload_t m1 = { .table_id = 0, .delta_bal = 100 };
@@ -585,26 +594,22 @@ static void test_tx_batch_recovery_replay(void) {
     st = vx_tx_commit(tx, &commit_lsn);
     assert(st == VX_OK && commit_lsn == 11);
     vx_tx_destroy(tx);
+    assert(vx_wal_mgr_close(wal) == VX_OK);
 
     /* Reset database to pristine state (simulating crash before checkpoint) */
     teardown_mock_db(&db);
     setup_mock_db(&db, 0);
     assert(mock_get_published(&db)->tables[0].balance_sum == 0);
 
-    /* Run recovery read from WAL and replay batch */
-    vx_wal_reader_t reader;
-    memset(&reader, 0, sizeof(reader));
-    uint64_t io_off = 0;
-    vx_wal_frame_t frame;
-    bool eof = false;
-
-    st = vx_wal_read_next_frame(&reader, wal_fd, &io_off, &frame, &eof);
-    assert(st == VX_OK && !eof);
-    assert(frame.op_type == VX_WAL_OP_TX_BATCH);
-    assert(frame.lsn == 11);
-
-    st = vx_tx_replay_batch(&db, &g_mock_ops, &frame);
-    assert(st == VX_OK);
+    /* Recover directly through numbered WAL manager and replay TX_BATCH */
+    vx_wal_mgr_t *wal_rec = NULL;
+    vx_wal_recover_stats_t rstats;
+    st = vx_wal_mgr_open_and_recover(wal_dir, 0ULL, 0ULL, true,
+                                     test_tx_recovery_apply_cb, &db,
+                                     &wal_rec, &rstats);
+    assert(st == VX_OK && wal_rec != NULL);
+    assert(rstats.frames_replayed == 1);
+    assert(rstats.max_lsn == 11);
 
     /* Assert all 3 operations replayed atomically */
     mock_cat_t *rec_pub = mock_get_published(&db);
@@ -613,9 +618,7 @@ static void test_tx_batch_recovery_replay(void) {
     assert(rec_pub->tables[1].row_count == 1);
     assert(rec_pub->tables[1].balance_sum == 300);
 
-    vx_wal_reader_destroy(&reader);
-    close(wal_fd);
-    unlink(wal_path);
+    assert(vx_wal_mgr_close(wal_rec) == VX_OK);
     teardown_mock_db(&db);
 }
 
@@ -623,9 +626,9 @@ static void test_tx_batch_recovery_replay(void) {
  * 7. Multi-Threaded Concurrent Reader / Writer Stress Test
  * ============================================================================ */
 typedef struct stress_ctx {
-    mock_db_t      *db;
-    int             wal_fd;
-    _Atomic bool    stop;
+    mock_db_t       *db;
+    vx_wal_mgr_t    *wal;
+    _Atomic bool     stop;
     _Atomic uint32_t commits;
     _Atomic uint32_t reads;
 } stress_ctx_t;
@@ -654,7 +657,7 @@ static void *stress_writer_thread(void *arg) {
     while (!atomic_load(&ctx->stop) && atomic_load(&ctx->commits) < 200) {
         vx_tx_t *tx = NULL;
         vx_status_t st = vx_tx_begin(ctx->db, &g_mock_ops, &ctx->db->write_mu,
-                                     ctx->wal_fd, false, ((uint64_t)tid << 32) | seq, &tx);
+                                     ctx->wal, ((uint64_t)tid << 32) | seq, &tx);
         if (st != VX_OK) continue;
 
         mock_mutation_payload_t m = { .table_id = seq % 2, .delta_bal = 1 };
@@ -678,14 +681,14 @@ static void test_tx_concurrent_stress(void) {
     mock_db_t db;
     setup_mock_db(&db, 0);
 
-    const char *wal_path = "/tmp/test_v2_wal_stress.wal";
-    unlink(wal_path);
-    int wal_fd = open(wal_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    assert(wal_fd >= 0);
+    const char *wal_dir = "/tmp/test_v2_wal_stress_dir";
+    setup_wal_dir(wal_dir);
+    vx_wal_mgr_t *wal = NULL;
+    assert(vx_wal_mgr_open_and_recover(wal_dir, 0ULL, 0ULL, false, NULL, NULL, &wal, NULL) == VX_OK);
 
     stress_ctx_t ctx = {
         .db = &db,
-        .wal_fd = wal_fd,
+        .wal = wal,
         .stop = false,
         .commits = 0,
         .reads = 0
@@ -712,8 +715,7 @@ static void test_tx_concurrent_stress(void) {
     printf("      -> Verified %u concurrent commits and %u lock-free snapshot reads.\n",
            atomic_load(&ctx.commits), atomic_load(&ctx.reads));
 
-    close(wal_fd);
-    unlink(wal_path);
+    assert(vx_wal_mgr_close(wal) == VX_OK);
     teardown_mock_db(&db);
 }
 

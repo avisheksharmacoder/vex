@@ -22,7 +22,6 @@
 #include "src/vx_seg.h"
 #include "src/vx_manifest.h"
 #include "src/vx_chunk.h"
-#include "include/vx_ast.h"
 
 static void dummy_owner_destroy(vx_owner_t *o) {
     (void)o;
@@ -457,140 +456,159 @@ static void test_hash_index_and_posting_lists(void) {
 }
 
 /* ============================================================================
- * 4. Test Cost Optimizer, Access-Path Selection & Explain Formatter
+ * 4. Test Cost Optimizer, Access-Path Selection & Explain Formatter (docs/v2/32)
  * ============================================================================ */
 static void test_plan_optimizer(void) {
     printf("[4/5] Testing logical-to-physical cost optimizer & explain formatter...\n");
 
-    /* Mock Catalog Setup */
-    vx_opt_catalog_t cat;
-    memset(&cat, 0, sizeof(cat));
-    cat.ntables = 1;
-    vx_opt_table_t tbl;
-    memset(&tbl, 0, sizeof(tbl));
-    strncpy(tbl.name, "users", sizeof(tbl.name) - 1);
-    tbl.table_id   = 1;
-    tbl.ncols      = 8;
-    tbl.total_rows = 12288;
-    tbl.nchunks    = 64;
-    tbl.pk_col     = 0;
-    tbl.nindexes   = 1;
-    tbl.indexes[0].is_unique = true;
-    tbl.indexes[0].ncols = 1;
-    tbl.indexes[0].col_idxs[0] = 1; /* index on col 1 */
-
-    vx_opt_table_t *tbl_ptr = &tbl;
-    cat.tables = &tbl_ptr;
-
-    /* Build AST Query:
-     * users -> Filter(country == "IN") -> Project(id, email, score) ->
-     * Join(orders) -> Sort(score DESC) -> Slice(limit=50)
-     */
-    vx_stmt_t stmt;
-    memset(&stmt, 0, sizeof(stmt));
-    stmt.kind = VX_STMT_QUERY;
-    stmt.u.query.explain = true;
-    stmt.u.query.source_table = (vx_span_t){ .ptr = "users", .len = 5 };
-
-    /* Construct stages */
-    vx_stage_t stages[5];
-    memset(stages, 0, sizeof(stages));
-
-    /* Stage 0: Filter */
-    stages[0].kind = VX_STAGE_FILTER;
-    vx_expr_t lit_rhs = { .kind = VX_EXPR_STR, .u.str = { .ptr = "IN", .len = 2 } };
-    vx_span_t part0 = { .ptr = "country", .len = 7 };
-    vx_expr_t id_lhs  = { .kind = VX_EXPR_IDENT, .u.ident = { .parts = &part0, .nparts = 1 } };
-    vx_expr_t filter_expr = {
-        .kind = VX_EXPR_BINARY,
-        .u.binary = { .op = VX_BINOP_EQ, .lhs = &id_lhs, .rhs = &lit_rhs }
+    vx_type_t u_types[8] = {
+        VX_TYPE_U64, VX_TYPE_STR, VX_TYPE_STR, VX_TYPE_STR,
+        VX_TYPE_F64, VX_TYPE_U64, VX_TYPE_I64, VX_TYPE_BOOL
     };
-    stages[0].u.filter.pred = &filter_expr;
+    vx_type_t o_types[4] = { VX_TYPE_U64, VX_TYPE_U64, VX_TYPE_F64, VX_TYPE_U64 };
 
-    /* Stage 1: Join */
-    stages[1].kind = VX_STAGE_JOIN;
-    stages[1].u.join.kind = VX_JOIN_INNER;
-    stages[1].u.join.right_table = (vx_span_t){ .ptr = "orders", .len = 6 };
+    vx_chunk_t u_chunks[16], o_chunks[8];
+    vx_col_chunk_t u_cols[16][8], o_cols[8][4];
+    vx_hot_chunk_entry_t u_hot[16], o_hot[8];
+    memset(u_chunks, 0, sizeof(u_chunks));
+    memset(o_chunks, 0, sizeof(o_chunks));
+    memset(u_cols, 0, sizeof(u_cols));
+    memset(o_cols, 0, sizeof(o_cols));
+    memset(u_hot, 0, sizeof(u_hot));
+    memset(o_hot, 0, sizeof(o_hot));
 
-    /* Stage 2: Project */
-    stages[2].kind = VX_STAGE_PROJECT;
-    vx_proj_item_t proj_items[3] = {
-        { .alias = { .ptr = "id", .len = 2 } },
-        { .alias = { .ptr = "email", .len = 5 } },
-        { .alias = { .ptr = "score", .len = 5 } }
+    for (uint32_t c = 0; c < 16u; ++c) {
+        vx_owner_init(&u_chunks[c].hdr, VX_OWN_CHUNK, dummy_owner_destroy);
+        u_chunks[c].nrows = 768u;
+        u_chunks[c].ncols = 8u;
+        u_chunks[c].cols  = u_cols[c];
+        for (uint32_t j = 0; j < 8u; ++j) {
+            u_cols[c][j].type            = u_types[j];
+            u_cols[c][j].zone.has_bounds = 1u;
+            u_cols[c][j].zone.min_val.i64 = 0;
+            u_cols[c][j].zone.max_val.i64 = 100000;
+            if (j == 2u) {
+                memcpy(u_cols[c][j].zone.min_val.str4, "AA\0\0", 4u);
+                memcpy(u_cols[c][j].zone.max_val.str4, "ZZ\0\0", 4u);
+            }
+        }
+        u_hot[c].chunk = &u_chunks[c];
+    }
+    for (uint32_t c = 0; c < 8u; ++c) {
+        vx_owner_init(&o_chunks[c].hdr, VX_OWN_CHUNK, dummy_owner_destroy);
+        o_chunks[c].nrows = 262u;
+        o_chunks[c].ncols = 4u;
+        o_chunks[c].cols  = o_cols[c];
+        for (uint32_t j = 0; j < 4u; ++j) {
+            o_cols[c][j].type            = o_types[j];
+            o_cols[c][j].zone.has_bounds = 1u;
+            o_cols[c][j].zone.min_val.u64 = 0ULL;
+            o_cols[c][j].zone.max_val.u64 = 10000ULL;
+        }
+        o_hot[c].chunk = &o_chunks[c];
+    }
+
+    vx_table_state_t users_ts, orders_ts;
+    memset(&users_ts, 0, sizeof(users_ts));
+    memset(&orders_ts, 0, sizeof(orders_ts));
+    users_ts.table_id   = 1u; users_ts.name = (char *)"users";
+    users_ts.ncols      = 8u; users_ts.pk_col_idx = 0u;
+    users_ts.col_types  = u_types;
+    users_ts.hot        = u_hot; users_ts.n_hot = 16u;
+
+    orders_ts.table_id   = 2u; orders_ts.name = (char *)"orders";
+    orders_ts.ncols      = 4u; orders_ts.pk_col_idx = 0u;
+    orders_ts.col_types  = o_types;
+    orders_ts.hot        = o_hot; orders_ts.n_hot = 8u;
+
+    uint32_t uidx_col[1] = { 1u };
+    vx_man_index_def_t u_idx = {
+        .index_id = 1u, .name = (char *)"idx_email", .col_ids = uidx_col,
+        .ncols = 1u, .flags = VX_IDX_FLAG_UNIQUE | VX_IDX_FLAG_HASH
     };
-    stages[2].u.project.items  = proj_items;
-    stages[2].u.project.nitems = 3;
-
-    /* Stage 3: Sort */
-    stages[3].kind = VX_STAGE_SORT;
-    vx_span_t sort_part = { .ptr = "score", .len = 5 };
-    vx_expr_t sort_expr = { .kind = VX_EXPR_IDENT, .u.ident = { .parts = &sort_part, .nparts = 1 } };
-    vx_sort_item_t sort_items[1] = {
-        { .expr = &sort_expr, .desc = true }
+    vx_plan_table_meta_t metas[2] = {
+        { .state = &users_ts,  .indexes = &u_idx, .n_indexes = 1u },
+        { .state = &orders_ts, .indexes = NULL,   .n_indexes = 0u }
     };
-    stages[3].u.sort.items  = sort_items;
-    stages[3].u.sort.nitems = 1;
 
-    /* Stage 4: Slice */
-    stages[4].kind = VX_STAGE_SLICE;
-    stages[4].u.slice.has_start = false;
-    stages[4].u.slice.has_stop  = true;
-    stages[4].u.slice.start     = 0;
-    stages[4].u.slice.stop      = 50;
+    /* Logical plan: Slice(50) -> Sort(score DESC) -> Project(id, email, score) ->
+     * Join(INNER) -> (Filter(country=="IN") -> Scan(users), Scan(orders)) */
+    vx_lscan_cfg_t u_scan_cfg = { .table_id = 1u, .table_name = "users",  .table_ncols = 8u };
+    vx_lscan_cfg_t o_scan_cfg = { .table_id = 2u, .table_name = "orders", .table_ncols = 4u };
+    vx_lplan_t u_scan = { .kind = VX_LOP_SCAN, .node_cfg = &u_scan_cfg };
+    vx_lplan_t o_scan = { .kind = VX_LOP_SCAN, .node_cfg = &o_scan_cfg };
 
-    stmt.u.query.stages  = stages;
-    stmt.u.query.nstages = 5;
+    vx_lpred_t fpred = {
+        .kind = VX_PRED_CMP_LIT, .op = VX_CMP_EQ, .col_idx = 2u,
+        .lit = { .type = VX_TYPE_STR, .v.str = { .bytes = (const uint8_t *)"IN", .len = 2 } }
+    };
+    vx_cm_set(&fpred.cols_used, 2u);
+    vx_lfilter_cfg_t fcfg = { .preds = &fpred, .n_preds = 1u };
+    vx_lplan_t lfilt = { .kind = VX_LOP_FILTER, .left = &u_scan, .node_cfg = &fcfg };
 
+    uint32_t lkeys[1] = { 0u }, rkeys[1] = { 1u };
+    vx_ljoin_cfg_t jcfg = {
+        .join_type = VX_JOIN_INNER, .left_ncols = 8u, .right_ncols = 4u,
+        .n_keys = 1u, .left_keys = lkeys, .right_keys = rkeys
+    };
+    vx_lplan_t ljoin = { .kind = VX_LOP_JOIN, .left = &lfilt, .right = &o_scan, .node_cfg = &jcfg };
+
+    uint32_t in_map[3] = { 0u, 1u, 4u };
+    vx_lproject_cfg_t pcfg = { .n_out_cols = 3u, .in_col_map = in_map };
+    vx_lplan_t lproj = { .kind = VX_LOP_PROJECT, .left = &ljoin, .node_cfg = &pcfg };
+
+    uint32_t skeys[1] = { 2u };
+    bool sdesc[1] = { true };
+    vx_lsort_cfg_t scfg = { .n_keys = 1u, .key_cols = skeys, .desc = sdesc, .primary_key_name = "score DESC" };
+    vx_lplan_t lsort = { .kind = VX_LOP_SORT, .left = &lproj, .node_cfg = &scfg };
+
+    vx_lslice_cfg_t slcfg = { .offset = 0u, .limit = 50u, .has_limit = true };
+    vx_lplan_t lslice = { .kind = VX_LOP_SLICE, .left = &lsort, .node_cfg = &slcfg };
+
+    vx_plan_opts_t opts = { .work_mem_bytes = 64u * 1024u * 1024u, .explain_only = true };
     vx_plan_result_t plan;
-    vx_status_t st = vx_plan_compile(&stmt, &cat, &plan);
+    vx_status_t st = vx_plan_optimize(&lslice, metas, 2u, &opts, &plan);
     assert(st == VX_OK);
     assert(plan.root != NULL);
-    assert(plan.n_pipelines > 0);
 
     /* Verify Top-K fusion occurred */
     assert(strcmp(plan.root->op_name, "TopK") == 0);
     assert(strstr(plan.root->detail, "limit=50") != NULL);
     assert(strstr(plan.root->detail, "score DESC") != NULL);
 
-    /* Verify child of TopK is Project */
+    /* Verify child of TopK is Project, above HashJoin, above TableScan */
     assert(plan.root->left != NULL);
     assert(strcmp(plan.root->left->op_name, "Project") == 0);
 
-    /* Format explain plan */
     char explain_buf[2048];
     st = vx_plan_format_explain(plan.root, explain_buf, sizeof(explain_buf));
     assert(st == VX_OK);
-    assert(strlen(explain_buf) > 0);
-
-    /* Verify explain formatting contains expected keywords and box-drawing runes */
-    assert(strstr(explain_buf, "TopK (limit=50, sort=score DESC)") != NULL);
+    assert(strstr(explain_buf, "TopK (limit=50, offset=0, sort=score DESC)") != NULL);
     assert(strstr(explain_buf, "└─ Project") != NULL);
     assert(strstr(explain_buf, "HashJoin") != NULL);
-    assert(strstr(explain_buf, "TableScan") != NULL);
+    assert(strstr(explain_buf, "TableScan (users") != NULL);
 
     printf("Generated Explain Plan Output:\n%s\n", explain_buf);
-
     vx_plan_destroy(&plan);
 
     /* Test PK access path selection */
     {
-        vx_stage_t pk_stage;
-        memset(&pk_stage, 0, sizeof(pk_stage));
-        pk_stage.kind = VX_STAGE_PK;
-        vx_expr_t pk_key = { .kind = VX_EXPR_INT, .u.i64 = 42 };
-        pk_stage.u.pk.key = &pk_key;
-
-        vx_stmt_t pk_stmt = stmt;
-        pk_stmt.u.query.stages  = &pk_stage;
-        pk_stmt.u.query.nstages = 1;
+        vx_lscan_cfg_t pk_sc = { .table_id = 1u, .table_name = "users", .table_ncols = 8u };
+        vx_lplan_t pk_scan = { .kind = VX_LOP_SCAN, .node_cfg = &pk_sc };
+        vx_lpred_t pk_pred = {
+            .kind = VX_PRED_CMP_LIT, .op = VX_CMP_EQ, .col_idx = 0u,
+            .lit = { .type = VX_TYPE_U64, .v.u64 = 42ULL }
+        };
+        vx_cm_set(&pk_pred.cols_used, 0u);
+        vx_lfilter_cfg_t pk_fc = { .preds = &pk_pred, .n_preds = 1u };
+        vx_lplan_t pk_filt = { .kind = VX_LOP_FILTER, .left = &pk_scan, .node_cfg = &pk_fc };
 
         vx_plan_result_t pk_plan;
-        st = vx_plan_compile(&pk_stmt, &cat, &pk_plan);
+        st = vx_plan_optimize(&pk_filt, metas, 2u, &opts, &pk_plan);
         assert(st == VX_OK);
         assert(pk_plan.root != NULL);
         assert(pk_plan.root->access.path == VX_ACCESS_PK_POINT);
-        assert(pk_plan.root->est_rows == 1);
+        assert(pk_plan.root->est_rows == 1u);
         vx_plan_destroy(&pk_plan);
     }
 }

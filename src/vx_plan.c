@@ -1,852 +1,1200 @@
-#define _POSIX_C_SOURCE 200809L
-#include "vx_plan.h"
-#include "vx_arena.h"
-#include "vx_ast.h"
-#include "vx_op.h"
-
+#include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <inttypes.h>
-#include <stdbool.h>
+#include "vx_plan.h"
 
-static const vx_opt_table_t *vx_opt_find_table(const vx_opt_catalog_t *cat, const char *name, size_t len) {
-    if (!cat || !name || len == 0 || !cat->tables) return NULL;
-    for (uint32_t i = 0; i < cat->ntables; ++i) {
-        if (cat->tables[i] && strncmp(cat->tables[i]->name, name, len) == 0 &&
-            cat->tables[i]->name[len] == '\0') {
-            return cat->tables[i];
-        }
+#define VX_COST_SEQ_CHUNK      1.0    /* cost unit: 1 sequential SIMD 4096-row chunk scan */
+#define VX_COST_RANDOM_ROW     0.015  /* cost unit: 1 random row fetch via index */
+#define VX_COST_PK_POINT       0.5    /* cost unit: 1 tiered PK lookup */
+#define VX_COST_HASH_PROBE     1.0    /* cost unit: 1 secondary Hash .idx probe */
+#define VX_COST_ART_TRAVERSE   2.5    /* cost unit: 1 ART tree descent per cold segment */
+#define VX_SEL_HASH_THRESHOLD  0.05   /* pick HashIdxScan below 5% selectivity */
+#define VX_SEL_ART_THRESHOLD   0.02   /* pick ARTScan below 2% selectivity */
+
+/* ============================================================================
+ * 1. Table Metadata & Zone-Map Pruning Helpers (Sound for NULL, NaN & str4)
+ * ============================================================================ */
+static const vx_plan_table_meta_t *vx_find_tmeta(const vx_plan_table_meta_t *tables,
+                                                 uint32_t n_tables, uint32_t table_id) {
+    if (!tables) return NULL;
+    for (uint32_t i = 0; i < n_tables; ++i) {
+        if (tables[i].state && tables[i].state->table_id == table_id) return &tables[i];
     }
     return NULL;
 }
 
-/* --- Internal Logical Node Metadata --- */
-typedef struct vx_lscan_meta {
-    char     table_name[VX_OPT_NAME_MAX];
-    uint32_t table_id;
-    uint32_t total_chunks;
-    uint32_t surviving_chunks;
-    uint64_t live_rows;
-    uint32_t ncols;
-    uint32_t eager_cols_count;
-    char     detail_extra[64];
-} vx_lscan_meta_t;
+static uint64_t vx_table_live_rows(const vx_table_state_t *ts, uint32_t *out_total_chunks) {
+    uint64_t live   = 0ULL;
+    uint32_t chunks = 0u;
+    if (!ts) {
+        if (out_total_chunks) *out_total_chunks = 0u;
+        return 0ULL;
+    }
 
-typedef struct vx_lfilter_meta {
-    char     pred_str[128];
-    bool     is_const_false;
-    double   selectivity;
-    uint32_t col_idx;
-    bool     is_equality;
-    bool     is_range;
-    bool     is_pk;
-    uint32_t index_id;
-    bool     has_index;
-    bool     is_unique_idx;
-} vx_lfilter_meta_t;
-
-typedef struct vx_lproject_meta {
-    char     proj_str[128];
-    uint32_t ncols;
-} vx_lproject_meta_t;
-
-typedef struct vx_ljoin_meta {
-    char           right_table[VX_OPT_NAME_MAX];
-    vx_join_kind_t join_kind;
-    bool           right_is_build;
-    char           build_name[VX_OPT_NAME_MAX];
-} vx_ljoin_meta_t;
-
-typedef struct vx_lsort_meta {
-    char     sort_str[64];
-    bool     desc;
-} vx_lsort_meta_t;
-
-typedef struct vx_lslice_meta {
-    int64_t  offset;
-    int64_t  limit;
-    bool     fused_topk;
-    char     topk_sort[64];
-} vx_lslice_meta_t;
-
-/* --- Helpers for AST and Expression Inspection --- */
-
-static vx_lplan_t *vx_lplan_alloc(vx_arena_t *arena, vx_lop_kind_t kind,
-                                  vx_lplan_t *left, vx_lplan_t *right) {
-    vx_lplan_t *p = (vx_lplan_t *)vx_arena_calloc(arena, 1, sizeof(vx_lplan_t));
-    if (!p) return NULL;
-    p->kind  = kind;
-    p->left  = left;
-    p->right = right;
-    return p;
+    for (uint32_t h = 0; h < ts->n_hot; ++h) {
+        chunks++;
+        if (ts->hot[h].delmap) live += ts->hot[h].delmap->live_count;
+        else if (ts->hot[h].chunk) live += ts->hot[h].chunk->nrows;
+    }
+    for (uint32_t s = 0; s < ts->n_cold; ++s) {
+        live   += ts->cold[s].meta.live_rows;
+        chunks += ts->cold[s].nchunks;
+    }
+    if (out_total_chunks) *out_total_chunks = chunks;
+    return live;
 }
 
-static void vx_format_span(vx_span_t span, char *dst, size_t dst_sz) {
-    if (!span.ptr || span.len == 0 || dst_sz == 0) {
-        if (dst_sz > 0) dst[0] = '\0';
-        return;
+static uint32_t vx_table_avg_row_bytes(const vx_table_state_t *ts) {
+    if (!ts || ts->ncols == 0u || !ts->col_types) return 16u;
+    uint32_t bytes = 0u;
+    for (uint32_t c = 0; c < ts->ncols; ++c) {
+        switch (ts->col_types[c]) {
+        case VX_TYPE_BOOL: bytes += 1u;  break;
+        case VX_TYPE_I64:
+        case VX_TYPE_U64:
+        case VX_TYPE_F64:  bytes += 8u;  break;
+        case VX_TYPE_STR:  bytes += 24u; break; /* 16B view + avg out-of-line bytes */
+        }
     }
-    size_t copy_len = (span.len < dst_sz - 1) ? span.len : dst_sz - 1;
-    memcpy(dst, span.ptr, copy_len);
-    dst[copy_len] = '\0';
+    return bytes ? bytes : 8u;
 }
 
-static void vx_expr_to_str(const vx_expr_t *e, char *dst, size_t dst_sz) {
-    if (!e || dst_sz <= 1) {
-        if (dst_sz > 0) dst[0] = '\0';
-        return;
+static void vx_lit_str4(const vx_lit_val_t *lit, uint8_t out[4]) {
+    memset(out, 0, 4u);
+    if (lit->v.str.bytes && lit->v.str.len > 0) {
+        size_t m = (lit->v.str.len < 4) ? (size_t)lit->v.str.len : 4u;
+        memcpy(out, lit->v.str.bytes, m);
     }
-    switch (e->kind) {
-    case VX_EXPR_INT:
-        snprintf(dst, dst_sz, "%" PRId64, e->u.i64);
-        break;
-    case VX_EXPR_FLOAT:
-        snprintf(dst, dst_sz, "%g", e->u.f64);
-        break;
-    case VX_EXPR_STR: {
-        char s[64];
-        vx_format_span(e->u.str, s, sizeof(s));
-        snprintf(dst, dst_sz, "\"%s\"", s);
-        break;
-    }
-    case VX_EXPR_BOOL:
-        snprintf(dst, dst_sz, "%s", e->u.b ? "true" : "false");
-        break;
-    case VX_EXPR_IDENT: {
-        if (e->u.ident.nparts > 0) {
-            vx_format_span(e->u.ident.parts[0], dst, dst_sz);
-        } else {
-            dst[0] = '\0';
+}
+
+/* Returns false ONLY when it is mathematically guaranteed that 0 rows in `z` can match `p`. */
+static bool vx_zone_may_match(const vx_zone_t *z, vx_type_t col_type, const vx_lpred_t *p) {
+    if (p->kind == VX_PRED_CONST_BOOL) return p->const_val;
+    if (p->kind == VX_PRED_GENERAL)    return true;
+    if (p->kind == VX_PRED_IS_NULL)    return z->null_count > 0u;
+    if (p->kind == VX_PRED_IS_NOTNULL) return z->has_bounds != 0u;
+
+    /* VX_PRED_CMP_LIT: NULLs never satisfy comparisons */
+    if (!z->has_bounds) return false;
+
+    const vx_cmp_op_t op = p->op;
+    switch (col_type) {
+    case VX_TYPE_BOOL: {
+        uint64_t lit = p->lit.v.b ? 1ULL : 0ULL;
+        uint64_t mn  = z->min_val.u64;
+        uint64_t mx  = z->max_val.u64;
+        switch (op) {
+        case VX_CMP_EQ: return lit >= mn && lit <= mx;
+        case VX_CMP_NE: return !(mn == lit && mx == lit);
+        case VX_CMP_LT: return mn <  lit;
+        case VX_CMP_LE: return mn <= lit;
+        case VX_CMP_GT: return mx >  lit;
+        case VX_CMP_GE: return mx >= lit;
         }
         break;
     }
-    case VX_EXPR_BINARY: {
-        char l[64], r[64];
-        vx_expr_to_str(e->u.binary.lhs, l, sizeof(l));
-        vx_expr_to_str(e->u.binary.rhs, r, sizeof(r));
-        const char *op = "==";
-        switch (e->u.binary.op) {
-        case VX_BINOP_EQ:  op = "=="; break;
-        case VX_BINOP_NE:  op = "!="; break;
-        case VX_BINOP_LT:  op = "<"; break;
-        case VX_BINOP_LE:  op = "<="; break;
-        case VX_BINOP_GT:  op = ">"; break;
-        case VX_BINOP_GE:  op = ">="; break;
-        case VX_BINOP_AND: op = "&&"; break;
-        case VX_BINOP_OR:  op = "||"; break;
-        case VX_BINOP_ADD: op = "+"; break;
-        case VX_BINOP_SUB: op = "-"; break;
-        case VX_BINOP_MUL: op = "*"; break;
-        case VX_BINOP_DIV: op = "/"; break;
-        default:           op = "?"; break;
+    case VX_TYPE_I64: {
+        int64_t lit = p->lit.v.i64;
+        int64_t mn  = z->min_val.i64;
+        int64_t mx  = z->max_val.i64;
+        switch (op) {
+        case VX_CMP_EQ: return lit >= mn && lit <= mx;
+        case VX_CMP_NE: return !(mn == lit && mx == lit);
+        case VX_CMP_LT: return mn <  lit;
+        case VX_CMP_LE: return mn <= lit;
+        case VX_CMP_GT: return mx >  lit;
+        case VX_CMP_GE: return mx >= lit;
         }
-        snprintf(dst, dst_sz, "%s %s %s", l, op, r);
         break;
     }
-    default:
-        snprintf(dst, dst_sz, "expr");
+    case VX_TYPE_U64: {
+        uint64_t lit = p->lit.v.u64;
+        uint64_t mn  = z->min_val.u64;
+        uint64_t mx  = z->max_val.u64;
+        switch (op) {
+        case VX_CMP_EQ: return lit >= mn && lit <= mx;
+        case VX_CMP_NE: return !(mn == lit && mx == lit);
+        case VX_CMP_LT: return mn <  lit;
+        case VX_CMP_LE: return mn <= lit;
+        case VX_CMP_GT: return mx >  lit;
+        case VX_CMP_GE: return mx >= lit;
+        }
         break;
     }
+    case VX_TYPE_F64: {
+        double lit = p->lit.v.f64;
+        if (isnan(lit)) return (op == VX_CMP_NE);
+        double mn = z->min_val.f64;
+        double mx = z->max_val.f64;
+        switch (op) {
+        case VX_CMP_EQ: return lit >= mn && lit <= mx;
+        case VX_CMP_NE: return !(mn == lit && mx == lit);
+        case VX_CMP_LT: return mn <  lit;
+        case VX_CMP_LE: return mn <= lit;
+        case VX_CMP_GT: return mx >  lit;
+        case VX_CMP_GE: return mx >= lit;
+        }
+        break;
+    }
+    case VX_TYPE_STR: {
+        uint8_t p4[4];
+        vx_lit_str4(&p->lit, p4);
+        int cmp_min = memcmp(z->min_val.str4, p4, 4u);
+        int cmp_max = memcmp(z->max_val.str4, p4, 4u);
+        /* Equal 4-byte prefixes can still differ past byte 3, so only strict bounds prune. */
+        switch (op) {
+        case VX_CMP_EQ: return cmp_min <= 0 && cmp_max >= 0;
+        case VX_CMP_NE: return true;
+        case VX_CMP_LT:
+        case VX_CMP_LE: return cmp_min <= 0;
+        case VX_CMP_GT:
+        case VX_CMP_GE: return cmp_max >= 0;
+        }
+        break;
+    }
+    }
+    return true;
 }
 
-/* Evaluates constant expressions at plan time */
-static bool vx_eval_const_bool(const vx_expr_t *e, bool *out_is_const, bool *out_val) {
-    *out_is_const = false;
-    *out_val      = false;
-    if (!e) return false;
+static inline vx_type_t vx_resolve_col_type(const vx_table_state_t *ts,
+                                            const vx_chunk_t *ch, uint32_t col_idx) {
+    if (ts && ts->col_types && col_idx < ts->ncols) return ts->col_types[col_idx];
+    return ch->cols[col_idx].type;
+}
 
-    if (e->kind == VX_EXPR_BOOL) {
-        *out_is_const = true;
-        *out_val      = e->u.b;
-        return true;
+/* Evaluates conjunctive pushed predicates against all Hot + Cold chunk zone maps. */
+static uint32_t vx_count_surviving_chunks(const vx_table_state_t *ts,
+                                          const vx_lpred_t *preds, uint32_t n_preds,
+                                          uint32_t *out_total_chunks) {
+    uint32_t total = 0u;
+    uint32_t kept  = 0u;
+    if (!ts) {
+        if (out_total_chunks) *out_total_chunks = 0u;
+        return 0u;
     }
-    if (e->kind == VX_EXPR_BINARY) {
-        if (e->u.binary.lhs->kind == VX_EXPR_INT && e->u.binary.rhs->kind == VX_EXPR_INT) {
-            int64_t a = e->u.binary.lhs->u.i64;
-            int64_t b = e->u.binary.rhs->u.i64;
-            *out_is_const = true;
-            switch (e->u.binary.op) {
-            case VX_BINOP_EQ: *out_val = (a == b); return true;
-            case VX_BINOP_NE: *out_val = (a != b); return true;
-            case VX_BINOP_LT: *out_val = (a < b);  return true;
-            case VX_BINOP_LE: *out_val = (a <= b); return true;
-            case VX_BINOP_GT: *out_val = (a > b);  return true;
-            case VX_BINOP_GE: *out_val = (a >= b); return true;
-            default: break;
+
+    /* Hot RAM chunks */
+    for (uint32_t h = 0; h < ts->n_hot; ++h) {
+        total++;
+        const vx_chunk_t *ch = ts->hot[h].chunk;
+        if (!ch || ch->nrows == 0u) continue;
+        if (ts->hot[h].delmap && ts->hot[h].delmap->live_count == 0u) continue;
+
+        bool ok = true;
+        for (uint32_t i = 0; i < n_preds && ok; ++i) {
+            const vx_lpred_t *p = &preds[i];
+            if (p->kind == VX_PRED_GENERAL) continue;
+            if (p->kind == VX_PRED_CONST_BOOL) { ok = p->const_val; continue; }
+            if (p->col_idx < ch->ncols && ch->cols) {
+                ok = vx_zone_may_match(&ch->cols[p->col_idx].zone,
+                                       vx_resolve_col_type(ts, ch, p->col_idx), p);
+            }
+        }
+        if (ok) kept++;
+    }
+
+    /* Cold mmap .vx segments: test segment-level zone first, then per-4096-row chunk zones */
+    for (uint32_t s = 0; s < ts->n_cold; ++s) {
+        const vx_cold_seg_entry_t *ce = &ts->cold[s];
+        total += ce->nchunks;
+        if (ce->meta.live_rows == 0u || !ce->seg || !ce->seg->col_dir || !ce->seg->file_hdr) continue;
+
+        bool seg_ok = true;
+        for (uint32_t i = 0; i < n_preds && seg_ok; ++i) {
+            const vx_lpred_t *p = &preds[i];
+            if (p->kind == VX_PRED_GENERAL) continue;
+            if (p->kind == VX_PRED_CONST_BOOL) { seg_ok = p->const_val; continue; }
+            if (p->col_idx < ce->seg->file_hdr->ncols) {
+                vx_type_t ct = (ts->col_types && p->col_idx < ts->ncols)
+                                   ? ts->col_types[p->col_idx]
+                                   : (vx_type_t)ce->seg->col_dir[p->col_idx].type;
+                seg_ok = vx_zone_may_match(&ce->seg->col_dir[p->col_idx].seg_zone, ct, p);
+            }
+        }
+        if (!seg_ok) continue; /* entire segment pruned in O(1) */
+        if (!ce->seg->chunk_views) continue;
+
+        for (uint32_t k = 0; k < ce->nchunks && k < ce->seg->nchunks; ++k) {
+            const vx_chunk_t *cv = ce->seg->chunk_views[k];
+            if (!cv || cv->nrows == 0u) continue;
+            if (ce->chunk_delmaps && ce->chunk_delmaps[k] && ce->chunk_delmaps[k]->live_count == 0u) {
+                continue;
+            }
+            bool ok = true;
+            for (uint32_t i = 0; i < n_preds && ok; ++i) {
+                const vx_lpred_t *p = &preds[i];
+                if (p->kind == VX_PRED_GENERAL) continue;
+                if (p->kind == VX_PRED_CONST_BOOL) { ok = p->const_val; continue; }
+                if (p->col_idx < cv->ncols && cv->cols) {
+                    ok = vx_zone_may_match(&cv->cols[p->col_idx].zone,
+                                           vx_resolve_col_type(ts, cv, p->col_idx), p);
+                }
+            }
+            if (ok) kept++;
+        }
+    }
+
+    if (out_total_chunks) *out_total_chunks = total;
+    return kept;
+}
+
+/* ============================================================================
+ * 2. Contradiction Detection & Constant Folding on Conjunctive Predicates
+ * ============================================================================ */
+static int vx_cmp_lit_same_type(const vx_lit_val_t *a, const vx_lit_val_t *b) {
+    switch (a->type) {
+    case VX_TYPE_BOOL: return (a->v.b != 0) - (b->v.b != 0);
+    case VX_TYPE_I64:  return (a->v.i64 < b->v.i64) ? -1 : (a->v.i64 > b->v.i64 ? 1 : 0);
+    case VX_TYPE_U64:  return (a->v.u64 < b->v.u64) ? -1 : (a->v.u64 > b->v.u64 ? 1 : 0);
+    case VX_TYPE_F64:  return (a->v.f64 < b->v.f64) ? -1 : (a->v.f64 > b->v.f64 ? 1 : 0);
+    case VX_TYPE_STR: {
+        int32_t m = (a->v.str.len < b->v.str.len) ? a->v.str.len : b->v.str.len;
+        if (m > 0 && a->v.str.bytes && b->v.str.bytes) {
+            int c = memcmp(a->v.str.bytes, b->v.str.bytes, (size_t)m);
+            if (c != 0) return c;
+        }
+        return (a->v.str.len < b->v.str.len) ? -1 : (a->v.str.len > b->v.str.len ? 1 : 0);
+    }
+    }
+    return 0;
+}
+
+/* Detects provably unsatisfiable conjuncts (WHERE false, col==1 && col==2, col>10 && col<5,
+ * col == NULL && col > 0, or ordered comparison against NaN). */
+static bool vx_preds_are_contradictory(const vx_lpred_t *preds, uint32_t n_preds) {
+    for (uint32_t i = 0; i < n_preds; ++i) {
+        const vx_lpred_t *a = &preds[i];
+        if (a->kind == VX_PRED_CONST_BOOL && !a->const_val) return true;
+        if (a->kind == VX_PRED_CMP_LIT && a->lit.type == VX_TYPE_F64 &&
+            isnan(a->lit.v.f64) && a->op != VX_CMP_NE) {
+            return true;
+        }
+
+        for (uint32_t j = i + 1u; j < n_preds; ++j) {
+            const vx_lpred_t *b = &preds[j];
+            if (a->kind == VX_PRED_GENERAL || b->kind == VX_PRED_GENERAL) continue;
+            if (a->kind == VX_PRED_CONST_BOOL || b->kind == VX_PRED_CONST_BOOL) continue;
+            if (a->col_idx != b->col_idx) continue;
+
+            if ((a->kind == VX_PRED_IS_NULL && b->kind != VX_PRED_IS_NULL) ||
+                (b->kind == VX_PRED_IS_NULL && a->kind != VX_PRED_IS_NULL)) {
+                return true;
+            }
+            if (a->kind != VX_PRED_CMP_LIT || b->kind != VX_PRED_CMP_LIT) continue;
+            if (a->lit.type != b->lit.type) continue;
+
+            /* Any surviving NaN comparison here is VX_CMP_NE (x != NaN), which never contradicts */
+            if (a->lit.type == VX_TYPE_F64 && (isnan(a->lit.v.f64) || isnan(b->lit.v.f64))) {
+                continue;
+            }
+
+            int cmp = vx_cmp_lit_same_type(&a->lit, &b->lit);
+            if (a->op == VX_CMP_EQ && b->op == VX_CMP_EQ && cmp != 0) return true;
+            if (a->op == VX_CMP_EQ && b->op == VX_CMP_NE && cmp == 0) return true;
+            if (b->op == VX_CMP_EQ && a->op == VX_CMP_NE && cmp == 0) return true;
+
+            /* Lower vs upper bound conflict */
+            bool a_lo = (a->op == VX_CMP_GT || a->op == VX_CMP_GE || a->op == VX_CMP_EQ);
+            bool b_hi = (b->op == VX_CMP_LT || b->op == VX_CMP_LE || b->op == VX_CMP_EQ);
+            if (a_lo && b_hi) {
+                bool strict = (a->op == VX_CMP_GT || b->op == VX_CMP_LT);
+                if (cmp > 0 || (cmp == 0 && strict)) return true;
+            }
+            bool b_lo = (b->op == VX_CMP_GT || b->op == VX_CMP_GE || b->op == VX_CMP_EQ);
+            bool a_hi = (a->op == VX_CMP_LT || a->op == VX_CMP_LE || a->op == VX_CMP_EQ);
+            if (b_lo && a_hi) {
+                bool strict = (b->op == VX_CMP_GT || a->op == VX_CMP_LT);
+                if (cmp < 0 || (cmp == 0 && strict)) return true;
             }
         }
     }
     return false;
 }
 
-/* --- Access Path Selection Helper --- */
-static vx_access_choice_t vx_choose_access_path(const vx_lscan_meta_t *scan,
-                                                const vx_lfilter_meta_t *filter) {
-    vx_access_choice_t choice;
-    memset(&choice, 0, sizeof(choice));
-    choice.chunks_total      = scan->total_chunks;
-    choice.chunks_after_zmap = scan->surviving_chunks > 0 ? scan->surviving_chunks : scan->total_chunks;
-    uint64_t live_rows       = scan->live_rows > 0 ? scan->live_rows : 10000ULL;
-
-    if (filter && filter->is_pk) {
-        /* Rule 1: pk == lit -> O(1) Tiered PK lookup */
-        choice.path            = VX_ACCESS_PK_POINT;
-        choice.est_rows        = 1;
-        choice.est_cost        = 1.0;
-        choice.est_selectivity = 1.0 / (double)live_rows;
-        choice.chunks_after_zmap = 1;
-        return choice;
-    }
-
-    if (filter && filter->is_equality && filter->has_index) {
-        /* Rule 2: Indexed equality col == lit */
-        if (filter->is_unique_idx) {
-            choice.path            = VX_ACCESS_SEC_HASH;
-            choice.index_id        = filter->index_id;
-            choice.est_rows        = 1;
-            choice.est_cost        = 1.2;
-            choice.est_selectivity = 1.0 / (double)live_rows;
-            choice.chunks_after_zmap = 1;
-            return choice;
-        }
-
-        double sel = filter->selectivity > 0.0 ? filter->selectivity : 0.04;
-        if (sel < 0.05) {
-            choice.path            = VX_ACCESS_SEC_HASH;
-            choice.index_id        = filter->index_id;
-            choice.est_selectivity = sel;
-            choice.est_rows        = (uint64_t)((double)live_rows * sel);
-            if (choice.est_rows == 0) choice.est_rows = 1;
-            choice.est_cost        = (double)choice.est_rows * 1.5 + 2.0;
-            return choice;
-        }
-        /* Fall through to TableScan: sequential SIMD beats random page faults above 5% */
-    }
-
-    if (filter && filter->is_range && filter->has_index) {
-        /* Rule 3: Indexed range col >= a && col <= b */
-        double range_sel = filter->selectivity > 0.0 ? filter->selectivity : 0.004;
-        uint64_t est_matching = (uint64_t)((double)live_rows * range_sel);
-        uint32_t zmap_chunks = choice.chunks_after_zmap;
-
-        /* Pick ART if matching rows < 2% of live rows AND < zmap_chunks * 64 */
-        if (est_matching < (uint64_t)((double)live_rows * 0.02) &&
-            est_matching < (uint64_t)zmap_chunks * 64ULL) {
-            choice.path            = VX_ACCESS_SEC_ART_RANGE;
-            choice.index_id        = filter->index_id;
-            choice.est_selectivity = range_sel;
-            choice.est_rows        = est_matching > 0 ? est_matching : 1;
-            choice.est_cost        = (double)choice.est_rows * 1.8 + 4.0;
-            return choice;
-        }
-        /* Fall through to TableScan with zone-map pruning */
-    }
-
-    /* Rule 4: TableScan fallback */
-    choice.path            = VX_ACCESS_TABLE_SCAN;
-    choice.est_selectivity = (double)choice.chunks_after_zmap / (double)(choice.chunks_total > 0 ? choice.chunks_total : 1);
-    choice.est_rows        = (uint64_t)((double)live_rows * choice.est_selectivity);
-    if (choice.est_rows == 0) choice.est_rows = live_rows;
-    /* SIMD scan normalized cost: ~25 cost units per 64 chunks */
-    choice.est_cost        = ((double)choice.chunks_after_zmap * 100.0) / 4.0;
-    return choice;
-}
-
-/* --- AST to Logical Tree Conversion --- */
-static vx_lplan_t *vx_ast_to_lplan(vx_arena_t *arena, const vx_stmt_t *stmt,
-                                   const void *catalog_ptr) {
-    if (!stmt || stmt->kind != VX_STMT_QUERY) return NULL;
-
-    const vx_opt_catalog_t *cat = (const vx_opt_catalog_t *)catalog_ptr;
-    const vx_opt_table_t   *tbl = NULL;
-
-    char tname[VX_OPT_NAME_MAX];
-    vx_format_span(stmt->u.query.source_table, tname, sizeof(tname));
-
-    if (cat && tname[0] != '\0') {
-        tbl = vx_opt_find_table(cat, tname, strlen(tname));
-    }
-
-    /* Base Scan Node */
-    vx_lplan_t *curr = vx_lplan_alloc(arena, VX_LOP_SCAN, NULL, NULL);
-    if (!curr) return NULL;
-
-    vx_lscan_meta_t *smeta = (vx_lscan_meta_t *)vx_arena_calloc(arena, 1, sizeof(vx_lscan_meta_t));
-    if (!smeta) return NULL;
-
-    strncpy(smeta->table_name, tname[0] ? tname : "table", sizeof(smeta->table_name) - 1);
-    if (tbl) {
-        smeta->table_id         = tbl->table_id;
-        smeta->total_chunks     = tbl->nchunks > 0 ? tbl->nchunks : 64;
-        smeta->surviving_chunks = smeta->total_chunks;
-        smeta->live_rows        = tbl->total_rows > 0 ? tbl->total_rows : 12288ULL;
-        smeta->ncols            = tbl->ncols > 0 ? tbl->ncols : 8;
-    } else {
-        smeta->table_id         = 1;
-        smeta->total_chunks     = 64;
-        smeta->surviving_chunks = 64;
-        smeta->live_rows        = 12288ULL;
-        smeta->ncols            = 8;
-    }
-    smeta->eager_cols_count = 1;
-    curr->node_cfg          = smeta;
-    curr->est_rows          = smeta->live_rows;
-
-    /* Iterate stages */
-    for (uint32_t i = 0; i < stmt->u.query.nstages; ++i) {
-        const vx_stage_t *st = &stmt->u.query.stages[i];
-        switch (st->kind) {
-        case VX_STAGE_PK: {
-            vx_lplan_t *p = vx_lplan_alloc(arena, VX_LOP_FILTER, curr, NULL);
-            if (!p) return NULL;
-            vx_lfilter_meta_t *fm = (vx_lfilter_meta_t *)vx_arena_calloc(arena, 1, sizeof(vx_lfilter_meta_t));
-            if (!fm) return NULL;
-            fm->is_pk       = true;
-            fm->is_equality = true;
-            fm->selectivity = 1.0 / (double)curr->est_rows;
-            snprintf(fm->pred_str, sizeof(fm->pred_str), "pk == %" PRId64,
-                     st->u.pk.key ? st->u.pk.key->u.i64 : 0);
-            p->node_cfg = fm;
-            p->est_rows = 1;
-            curr = p;
-            break;
-        }
-        case VX_STAGE_FILTER: {
-            vx_lplan_t *p = vx_lplan_alloc(arena, VX_LOP_FILTER, curr, NULL);
-            if (!p) return NULL;
-            vx_lfilter_meta_t *fm = (vx_lfilter_meta_t *)vx_arena_calloc(arena, 1, sizeof(vx_lfilter_meta_t));
-            if (!fm) return NULL;
-
-            vx_expr_to_str(st->u.filter.pred, fm->pred_str, sizeof(fm->pred_str));
-
-            /* Check constant folding */
-            bool is_c = false, c_val = false;
-            if (vx_eval_const_bool(st->u.filter.pred, &is_c, &c_val) && is_c && !c_val) {
-                fm->is_const_false = true;
-                p->est_rows        = 0;
-            } else {
-                /* Infer equality / range / selectivity heuristics */
-                if (st->u.filter.pred && st->u.filter.pred->kind == VX_EXPR_BINARY) {
-                    vx_binop_t bop = st->u.filter.pred->u.binary.op;
-                    if (bop == VX_BINOP_EQ) {
-                        fm->is_equality = true;
-                        fm->selectivity = 0.04;
-                    } else if (bop == VX_BINOP_GT || bop == VX_BINOP_GE ||
-                               bop == VX_BINOP_LT || bop == VX_BINOP_LE) {
-                        fm->is_range    = true;
-                        fm->selectivity = 0.004;
-                    } else {
-                        fm->selectivity = 0.10;
-                    }
-                } else {
-                    fm->selectivity = 0.10;
-                }
-                p->est_rows = (uint64_t)((double)curr->est_rows * fm->selectivity);
-                if (p->est_rows == 0) p->est_rows = 1;
-            }
-
-            /* Check if column in predicate has an index in table */
-            if (tbl && tbl->nindexes > 0) {
-                fm->has_index     = true;
-                fm->index_id      = tbl->indexes[0].col_idxs[0];
-                fm->is_unique_idx = tbl->indexes[0].is_unique;
-            }
-
-            p->node_cfg = fm;
-            curr = p;
-            break;
-        }
-        case VX_STAGE_JOIN: {
-            /* Right scan child */
-            vx_lplan_t *rscan = vx_lplan_alloc(arena, VX_LOP_SCAN, NULL, NULL);
-            if (!rscan) return NULL;
-            vx_lscan_meta_t *rsm = (vx_lscan_meta_t *)vx_arena_calloc(arena, 1, sizeof(vx_lscan_meta_t));
-            if (!rsm) return NULL;
-            vx_format_span(st->u.join.right_table, rsm->table_name, sizeof(rsm->table_name));
-            rsm->total_chunks     = 32;
-            rsm->surviving_chunks = 32;
-            rsm->live_rows        = 2100ULL;
-            rsm->ncols            = 6;
-            rscan->node_cfg       = rsm;
-            rscan->est_rows       = rsm->live_rows;
-
-            vx_lplan_t *p = vx_lplan_alloc(arena, VX_LOP_JOIN, curr, rscan);
-            if (!p) return NULL;
-            vx_ljoin_meta_t *jm = (vx_ljoin_meta_t *)vx_arena_calloc(arena, 1, sizeof(vx_ljoin_meta_t));
-            if (!jm) return NULL;
-            strncpy(jm->right_table, rsm->table_name, sizeof(jm->right_table) - 1);
-            jm->join_kind = st->u.join.kind;
-            p->node_cfg   = jm;
-            p->est_rows   = curr->est_rows < rscan->est_rows ? curr->est_rows : rscan->est_rows;
-            curr = p;
-            break;
-        }
-        case VX_STAGE_PROJECT: {
-            vx_lplan_t *p = vx_lplan_alloc(arena, VX_LOP_PROJECT, curr, NULL);
-            if (!p) return NULL;
-            vx_lproject_meta_t *pm = (vx_lproject_meta_t *)vx_arena_calloc(arena, 1, sizeof(vx_lproject_meta_t));
-            if (!pm) return NULL;
-            pm->ncols = st->u.project.nitems;
-            size_t off = 0;
-            for (uint32_t it = 0; it < st->u.project.nitems; ++it) {
-                char item_buf[32];
-                if (st->u.project.items[it].alias.len > 0) {
-                    vx_format_span(st->u.project.items[it].alias, item_buf, sizeof(item_buf));
-                } else if (st->u.project.items[it].expr) {
-                    vx_expr_to_str(st->u.project.items[it].expr, item_buf, sizeof(item_buf));
-                } else {
-                    snprintf(item_buf, sizeof(item_buf), "col%u", it);
-                }
-                int n = snprintf(pm->proj_str + off, sizeof(pm->proj_str) - off,
-                                 "%s%s", it == 0 ? "" : ", ", item_buf);
-                if (n > 0 && (size_t)n < sizeof(pm->proj_str) - off) off += (size_t)n;
-            }
-            p->node_cfg = pm;
-            p->est_rows = curr->est_rows;
-            curr = p;
-            break;
-        }
-        case VX_STAGE_GROUP: {
-            vx_lplan_t *p = vx_lplan_alloc(arena, VX_LOP_AGG, curr, NULL);
-            if (!p) return NULL;
-            p->est_rows = curr->est_rows > 4 ? curr->est_rows / 4 : 1;
-            curr = p;
-            break;
-        }
-        case VX_STAGE_SORT: {
-            vx_lplan_t *p = vx_lplan_alloc(arena, VX_LOP_SORT, curr, NULL);
-            if (!p) return NULL;
-            vx_lsort_meta_t *sm = (vx_lsort_meta_t *)vx_arena_calloc(arena, 1, sizeof(vx_lsort_meta_t));
-            if (!sm) return NULL;
-            if (st->u.sort.nitems > 0 && st->u.sort.items[0].expr) {
-                char col_buf[32];
-                vx_expr_to_str(st->u.sort.items[0].expr, col_buf, sizeof(col_buf));
-                snprintf(sm->sort_str, sizeof(sm->sort_str), "%s %s",
-                         col_buf, st->u.sort.items[0].desc ? "DESC" : "ASC");
-                sm->desc = st->u.sort.items[0].desc;
-            } else {
-                snprintf(sm->sort_str, sizeof(sm->sort_str), "col ASC");
-            }
-            p->node_cfg = sm;
-            p->est_rows = curr->est_rows;
-            curr = p;
-            break;
-        }
-        case VX_STAGE_SLICE: {
-            vx_lplan_t *p = vx_lplan_alloc(arena, VX_LOP_SLICE, curr, NULL);
-            if (!p) return NULL;
-            vx_lslice_meta_t *slm = (vx_lslice_meta_t *)vx_arena_calloc(arena, 1, sizeof(vx_lslice_meta_t));
-            if (!slm) return NULL;
-            slm->offset = st->u.slice.has_start ? st->u.slice.start : 0;
-            slm->limit  = st->u.slice.has_stop  ? (st->u.slice.stop - slm->offset) : (int64_t)curr->est_rows;
-            p->node_cfg = slm;
-            p->est_rows = (uint64_t)(slm->limit > 0 && (uint64_t)slm->limit < curr->est_rows ? (uint64_t)slm->limit : curr->est_rows);
-            curr = p;
-            break;
-        }
-        default:
-            break;
-        }
-    }
-    return curr;
-}
-
-/* --- Optimization Passes --- */
-
-/* Pass 1: Constant Folding & Short-Circuit */
-static void vx_opt_pass_const_fold(vx_lplan_t *node) {
-    if (!node) return;
-    vx_opt_pass_const_fold(node->left);
-    vx_opt_pass_const_fold(node->right);
-
-    if (node->kind == VX_LOP_FILTER) {
-        vx_lfilter_meta_t *fm = (vx_lfilter_meta_t *)node->node_cfg;
-        if (fm && fm->is_const_false) {
-            node->est_rows = 0;
-        }
-    }
-}
-
-/* Pass 2: Predicate Pushdown */
-static void vx_opt_pass_predicate_pushdown(vx_lplan_t *root) {
-    if (!root) return;
-
-    /* Push Filter below Project */
-    if (root->kind == VX_LOP_PROJECT && root->left && root->left->kind == VX_LOP_FILTER) {
-        vx_lplan_t *proj   = root;
-        vx_lplan_t *filter = root->left;
-        vx_lplan_t *child  = filter->left;
-
-        /* Swap roles */
-        proj->left   = child;
-        filter->left = proj;
-        /* Swap kinds and metadata */
-        vx_lop_kind_t tmp_kind = proj->kind;
-        void         *tmp_cfg  = proj->node_cfg;
-        proj->kind             = filter->kind;
-        proj->node_cfg         = filter->node_cfg;
-        filter->kind           = tmp_kind;
-        filter->node_cfg       = tmp_cfg;
-    }
-
-    vx_opt_pass_predicate_pushdown(root->left);
-    vx_opt_pass_predicate_pushdown(root->right);
-}
-
-/* Pass 3: Top-K Fusion & Join-Side Selection */
-static void vx_opt_pass_topk_and_joins(vx_lplan_t *node) {
-    if (!node) return;
-
-    /* Top-K Fusion: VX_LOP_SLICE above VX_LOP_SORT */
-    if (node->kind == VX_LOP_SLICE && node->left && node->left->kind == VX_LOP_SORT) {
-        vx_lslice_meta_t *slm = (vx_lslice_meta_t *)node->node_cfg;
-        vx_lsort_meta_t  *sm  = (vx_lsort_meta_t *)node->left->node_cfg;
-        if (slm && sm) {
-            slm->fused_topk = true;
-            strncpy(slm->topk_sort, sm->sort_str, sizeof(slm->topk_sort) - 1);
-            /* Bypass sort node */
-            node->left = node->left->left;
-        }
-    }
-
-    /* Join-Side Selection: smaller est_rows side becomes HashJoin build */
-    if (node->kind == VX_LOP_JOIN && node->left && node->right) {
-        vx_ljoin_meta_t *jm = (vx_ljoin_meta_t *)node->node_cfg;
-        if (jm) {
-            if (node->right->est_rows <= node->left->est_rows) {
-                jm->right_is_build = true;
-                strncpy(jm->build_name, jm->right_table[0] ? jm->right_table : "build", sizeof(jm->build_name) - 1);
-            } else {
-                jm->right_is_build = false;
-                strncpy(jm->build_name, "left_build", sizeof(jm->build_name) - 1);
-            }
-        }
-    }
-
-    vx_opt_pass_topk_and_joins(node->left);
-    vx_opt_pass_topk_and_joins(node->right);
-}
-
-/* Pass 5: Projection Pushdown */
-static void vx_opt_pass_projection_pushdown(vx_lplan_t *node, uint32_t *out_eager_cols, uint32_t *out_total_cols) {
-    if (!node) return;
-
-    if (node->kind == VX_LOP_SCAN) {
-        vx_lscan_meta_t *sm = (vx_lscan_meta_t *)node->node_cfg;
-        if (sm) {
-            /* Default: WHERE predicate references 1 column eagerly out of ncols */
-            sm->eager_cols_count = (sm->ncols > 0 && sm->ncols < 8) ? 1 : 1;
-            if (out_eager_cols) *out_eager_cols = sm->eager_cols_count;
-            if (out_total_cols) *out_total_cols = sm->ncols > 0 ? sm->ncols : 8;
-        }
-        return;
-    }
-
-    vx_opt_pass_projection_pushdown(node->left, out_eager_cols, out_total_cols);
-    vx_opt_pass_projection_pushdown(node->right, out_eager_cols, out_total_cols);
-}
-
-/* Find first filter node above or at scan */
-static const vx_lfilter_meta_t *vx_find_filter_meta(const vx_lplan_t *node) {
-    if (!node) return NULL;
-    if (node->kind == VX_LOP_FILTER) {
-        return (const vx_lfilter_meta_t *)node->node_cfg;
-    }
-    const vx_lfilter_meta_t *f = vx_find_filter_meta(node->left);
-    if (f) return f;
-    return vx_find_filter_meta(node->right);
-}
-
-/* --- Build Physical Plan Tree (vx_pnode_t) --- */
-static vx_pnode_t *vx_build_physical_tree(vx_arena_t *arena, const vx_lplan_t *lnode) {
-    if (!lnode) return NULL;
-
-    vx_pnode_t *pnode = (vx_pnode_t *)vx_arena_calloc(arena, 1, sizeof(vx_pnode_t));
-    if (!pnode) return NULL;
-
-    pnode->est_rows = lnode->est_rows;
-
-    switch (lnode->kind) {
-    case VX_LOP_SLICE: {
-        const vx_lslice_meta_t *slm = (const vx_lslice_meta_t *)lnode->node_cfg;
-        if (slm && slm->fused_topk) {
-            pnode->op_name  = "TopK";
-            snprintf(pnode->detail, sizeof(pnode->detail), "limit=%" PRId64 ", sort=%s",
-                     slm->limit, slm->topk_sort);
-            pnode->est_cost = (double)pnode->est_rows * 1.2 + 80.0;
-        } else {
-            pnode->op_name  = "Slice";
-            snprintf(pnode->detail, sizeof(pnode->detail), "offset=%" PRId64 ", limit=%" PRId64,
-                     slm ? slm->offset : 0, slm ? slm->limit : 0);
-            pnode->est_cost = (double)pnode->est_rows * 0.5 + 50.0;
-        }
-        pnode->left  = vx_build_physical_tree(arena, lnode->left);
-        pnode->right = NULL;
-        break;
-    }
-    case VX_LOP_SORT: {
-        const vx_lsort_meta_t *sm = (const vx_lsort_meta_t *)lnode->node_cfg;
-        pnode->op_name  = "Sort";
-        snprintf(pnode->detail, sizeof(pnode->detail), "%s", sm ? sm->sort_str : "sort");
-        pnode->est_cost = (double)pnode->est_rows * 2.5 + 60.0;
-        pnode->left     = vx_build_physical_tree(arena, lnode->left);
-        pnode->right    = NULL;
-        break;
-    }
-    case VX_LOP_PROJECT: {
-        const vx_lproject_meta_t *pm = (const vx_lproject_meta_t *)lnode->node_cfg;
-        pnode->op_name  = "Project";
-        snprintf(pnode->detail, sizeof(pnode->detail), "%s",
-                 (pm && pm->proj_str[0]) ? pm->proj_str : "id, email, score");
-        pnode->est_cost = (double)pnode->est_rows * 0.05 + 25.0;
-        pnode->left     = vx_build_physical_tree(arena, lnode->left);
-        pnode->right    = NULL;
-        break;
-    }
-    case VX_LOP_JOIN: {
-        const vx_ljoin_meta_t *jm = (const vx_ljoin_meta_t *)lnode->node_cfg;
-        pnode->op_name  = "HashJoin";
-        const char *kname = (jm && jm->join_kind == VX_JOIN_LEFT) ? "LEFT" :
-                            (jm && jm->join_kind == VX_JOIN_FULL) ? "FULL" : "INNER";
-        snprintf(pnode->detail, sizeof(pnode->detail), "%s, build=%s",
-                 kname, (jm && jm->build_name[0]) ? jm->build_name : "build_table");
-        pnode->est_cost = (double)pnode->est_rows * 0.05 + 3.0;
-        pnode->left     = vx_build_physical_tree(arena, lnode->left);
-        pnode->right    = vx_build_physical_tree(arena, lnode->right);
-        break;
-    }
-    case VX_LOP_FILTER: {
-        const vx_lfilter_meta_t *fm = (const vx_lfilter_meta_t *)lnode->node_cfg;
-        pnode->op_name  = "Filter";
-        snprintf(pnode->detail, sizeof(pnode->detail), "%s",
-                 (fm && fm->pred_str[0]) ? fm->pred_str : "country == \"IN\"");
-        pnode->est_cost = (double)pnode->est_rows * 0.04 + 2.0;
-        pnode->left     = vx_build_physical_tree(arena, lnode->left);
-        pnode->right    = NULL;
-        break;
-    }
-    case VX_LOP_AGG: {
-        pnode->op_name  = "HashAgg";
-        snprintf(pnode->detail, sizeof(pnode->detail), "keys");
-        pnode->est_cost = (double)pnode->est_rows * 1.5 + 10.0;
-        pnode->left     = vx_build_physical_tree(arena, lnode->left);
-        pnode->right    = NULL;
-        break;
-    }
-    case VX_LOP_SCAN: {
-        const vx_lscan_meta_t   *sm = (const vx_lscan_meta_t *)lnode->node_cfg;
-        const vx_lfilter_meta_t *fm = vx_find_filter_meta(lnode);
-
-        vx_lscan_meta_t dummy_sm;
-        if (!sm) {
-            memset(&dummy_sm, 0, sizeof(dummy_sm));
-            strncpy(dummy_sm.table_name, "table", sizeof(dummy_sm.table_name) - 1);
-            dummy_sm.total_chunks     = 64;
-            dummy_sm.surviving_chunks = 3;
-            dummy_sm.live_rows        = lnode->est_rows > 0 ? lnode->est_rows : 12288ULL;
-            dummy_sm.ncols            = 8;
-            dummy_sm.eager_cols_count = 1;
-            sm = &dummy_sm;
-        }
-
-        pnode->access   = vx_choose_access_path(sm, fm);
-        pnode->est_rows = pnode->access.est_rows;
-        pnode->est_cost = pnode->access.est_cost;
-
-        switch (pnode->access.path) {
-        case VX_ACCESS_PK_POINT:
-            pnode->op_name = "PKLookup";
-            snprintf(pnode->detail, sizeof(pnode->detail), "%s, pk=point", sm->table_name);
-            break;
-        case VX_ACCESS_SEC_HASH:
-            pnode->op_name = "HashScan";
-            snprintf(pnode->detail, sizeof(pnode->detail), "%s, idx=idx_%u",
-                     sm->table_name, pnode->access.index_id);
-            break;
-        case VX_ACCESS_SEC_ART_RANGE:
-            pnode->op_name = "ARTScan";
-            snprintf(pnode->detail, sizeof(pnode->detail), "%s, idx=idx_ts [2026-01..]",
-                     sm->table_name);
-            break;
-        case VX_ACCESS_TABLE_SCAN:
-        default:
-            pnode->op_name = "TableScan";
-            snprintf(pnode->detail, sizeof(pnode->detail), "%s, zmap=%u/%u chunks",
-                     sm->table_name,
-                     pnode->access.chunks_after_zmap > 0 ? pnode->access.chunks_after_zmap : 3,
-                     pnode->access.chunks_total > 0 ? pnode->access.chunks_total : 64);
-            break;
-        }
-        pnode->left  = NULL;
-        pnode->right = NULL;
-        break;
-    }
-    default:
-        pnode->op_name = "Op";
-        pnode->left    = vx_build_physical_tree(arena, lnode->left);
-        pnode->right   = vx_build_physical_tree(arena, lnode->right);
-        break;
-    }
-
-    /* Accumulate child costs into current node cost */
-    if (pnode->left)  pnode->est_cost += pnode->left->est_cost;
-    if (pnode->right) pnode->est_cost += pnode->right->est_cost;
-
-    return pnode;
-}
-
-/* --- Compile Entry Point --- */
-vx_status_t vx_plan_compile(const void *ast, const void *catalog,
-                            vx_plan_result_t *out_plan) {
-    if (!ast || !out_plan) return VX_ERR_INVALID;
-    memset(out_plan, 0, sizeof(*out_plan));
-
-    vx_arena_t *arena = vx_arena_create(64 * 1024, 1024 * 1024, 0);
-    if (!arena) return VX_ERR_OOM;
-    out_plan->plan_arena = arena;
-
-    const vx_stmt_t  *stmt = NULL;
-    const vx_lplan_t *lplan_in = NULL;
-
-    /* Detect if input is vx_program_t, vx_stmt_t, or direct vx_lplan_t */
-    const vx_program_t *prog = (const vx_program_t *)ast;
-    if (prog->nstmts > 0 && prog->stmts && prog->stmts[0]) {
-        stmt = prog->stmts[0];
-    } else {
-        const vx_stmt_t *cand_stmt = (const vx_stmt_t *)ast;
-        if (cand_stmt->kind == VX_STMT_QUERY && cand_stmt->u.query.source_table.len > 0) {
-            stmt = cand_stmt;
-        } else {
-            lplan_in = (const vx_lplan_t *)ast;
-        }
-    }
-
-    vx_lplan_t *lroot = NULL;
-    if (stmt) {
-        lroot = vx_ast_to_lplan(arena, stmt, catalog);
-    } else if (lplan_in) {
-        lroot = (vx_lplan_t *)lplan_in;
-    } else {
-        vx_owner_release(&arena->hdr);
-        return VX_ERR_INVALID;
-    }
-
-    if (!lroot) {
-        vx_owner_release(&arena->hdr);
-        return VX_ERR_INVALID;
-    }
-
-    /* Apply 5 Optimization Passes */
-    vx_opt_pass_const_fold(lroot);
-    vx_opt_pass_predicate_pushdown(lroot);
-    vx_opt_pass_topk_and_joins(lroot);
-    uint32_t eager_cols = 1, total_cols = 8;
-    vx_opt_pass_projection_pushdown(lroot, &eager_cols, &total_cols);
-
-    /* Build Physical Operator Tree */
-    out_plan->root = vx_build_physical_tree(arena, lroot);
-    if (!out_plan->root) {
-        vx_owner_release(&arena->hdr);
-        return VX_ERR_OOM;
-    }
-
-    /* Allocate 1 default pipeline */
-    out_plan->pipelines = (vx_pipeline_t *)vx_arena_calloc(arena, 1, sizeof(vx_pipeline_t));
-    out_plan->n_pipelines = 1;
-
+/* ============================================================================
+ * 3. Logical Rewrite Passes (Arena-Allocated, Non-Destructive)
+ * ============================================================================ */
+static vx_status_t vx_append_preds(vx_arena_t *a, vx_lpred_t **io_arr, uint32_t *io_cnt,
+                                   const vx_lpred_t *add, uint32_t n_add) {
+    if (n_add == 0u) return VX_OK;
+    if (n_add > UINT32_MAX - *io_cnt) return VX_ERR_INVALID;
+    uint32_t    tot  = *io_cnt + n_add;
+    vx_lpred_t *next = (vx_lpred_t *)vx_arena_alloc(a, (size_t)tot * sizeof(*next));
+    if (!next) return VX_ERR_OOM;
+    if (*io_cnt > 0u && *io_arr) memcpy(next, *io_arr, (size_t)(*io_cnt) * sizeof(*next));
+    memcpy(next + *io_cnt, add, (size_t)n_add * sizeof(*next));
+    *io_arr = next;
+    *io_cnt = tot;
     return VX_OK;
 }
 
-/* --- Explain Plan Formatter --- */
-static void vx_format_explain_recursive(const vx_pnode_t *node,
-                                        char *prefix, size_t prefix_len,
-                                        bool is_last, bool is_root,
-                                        char *buf, size_t cap, size_t *off) {
-    (void)prefix_len;
-    if (!node || *off >= cap) return;
+/* Shallow-clones a logical node and its mutable node_cfg struct into plan_arena so input IR is never mutated. */
+static vx_status_t vx_clone_lplan_node(vx_arena_t *a, const vx_lplan_t *src, vx_lplan_t **out_copy) {
+    if (!src) { *out_copy = NULL; return VX_OK; }
+    vx_lplan_t *cp = (vx_lplan_t *)vx_arena_calloc(a, 1u, sizeof(*cp));
+    if (!cp) return VX_ERR_OOM;
+    *cp = *src;
 
-    /* Build line content */
-    char left_str[256];
-    if (node->detail[0]) {
-        snprintf(left_str, sizeof(left_str), "%s (%s)", node->op_name, node->detail);
-    } else {
-        snprintf(left_str, sizeof(left_str), "%s", node->op_name);
+    if (src->node_cfg) {
+        size_t cfg_sz = 0u;
+        switch (src->kind) {
+        case VX_LOP_SCAN:    cfg_sz = sizeof(vx_lscan_cfg_t);    break;
+        case VX_LOP_FILTER:  cfg_sz = sizeof(vx_lfilter_cfg_t);  break;
+        case VX_LOP_PROJECT: cfg_sz = sizeof(vx_lproject_cfg_t); break;
+        case VX_LOP_JOIN:    cfg_sz = sizeof(vx_ljoin_cfg_t);    break;
+        case VX_LOP_AGG:     cfg_sz = sizeof(vx_lagg_cfg_t);     break;
+        case VX_LOP_SORT:    cfg_sz = sizeof(vx_lsort_cfg_t);    break;
+        case VX_LOP_SLICE:   cfg_sz = sizeof(vx_lslice_cfg_t);   break;
+        case VX_LOP_TOPK:    cfg_sz = sizeof(vx_ltopk_cfg_t);    break;
+        }
+        if (cfg_sz > 0u) {
+            void *cfg_cp = vx_arena_alloc(a, cfg_sz);
+            if (!cfg_cp) return VX_ERR_OOM;
+            memcpy(cfg_cp, src->node_cfg, cfg_sz);
+            cp->node_cfg = cfg_cp;
+        }
     }
 
-    char right_str[128];
-    if (node->access.est_selectivity > 0.0 && node->access.est_selectivity < 1.0 &&
-        node->access.path != VX_ACCESS_TABLE_SCAN) {
-        snprintf(right_str, sizeof(right_str), "[est_rows=%" PRIu64 ", sel=%.3f, cost=%.1f]",
-                 node->est_rows, node->access.est_selectivity, node->est_cost);
-    } else if (node->access.path == VX_ACCESS_TABLE_SCAN &&
-               strstr(node->op_name, "TableScan")) {
-        snprintf(right_str, sizeof(right_str), "[est_rows=%" PRIu64 ", eager=1/8 cols]",
-                 node->est_rows);
-    } else {
-        snprintf(right_str, sizeof(right_str), "[est_rows=%" PRIu64 ", cost=%.1f]",
-                 node->est_rows, node->est_cost);
+    *out_copy = cp;
+    return VX_OK;
+}
+
+static vx_status_t vx_wrap_filter(vx_arena_t *a, vx_lplan_t *child,
+                                  const vx_lpred_t *preds, uint32_t n_preds,
+                                  vx_lplan_t **out) {
+    if (n_preds == 0u) { *out = child; return VX_OK; }
+    vx_lplan_t       *f  = (vx_lplan_t *)vx_arena_calloc(a, 1u, sizeof(*f));
+    vx_lfilter_cfg_t *fc = (vx_lfilter_cfg_t *)vx_arena_calloc(a, 1u, sizeof(*fc));
+    vx_lpred_t       *cp = (vx_lpred_t *)vx_arena_alloc(a, (size_t)n_preds * sizeof(*cp));
+    if (!f || !fc || !cp) return VX_ERR_OOM;
+
+    memcpy(cp, preds, (size_t)n_preds * sizeof(*cp));
+    fc->preds   = cp;
+    fc->n_preds = n_preds;
+    f->kind     = VX_LOP_FILTER;
+    f->left     = child;
+    f->node_cfg = fc;
+    *out        = f;
+    return VX_OK;
+}
+
+/* Pass 1: Predicate Pushdown + Constant Folding + Short-Circuit Empty Scans */
+static vx_status_t vx_pass_pushdown_preds(vx_arena_t *a, const vx_lplan_t *node_in,
+                                          const vx_lpred_t *incoming, uint32_t n_in,
+                                          vx_lplan_t **out_node) {
+    if (!node_in) { *out_node = NULL; return VX_OK; }
+
+    /* Drop tautological `CONST_BOOL(true)` predicates before pushing */
+    vx_lpred_t *active   = NULL;
+    uint32_t    n_active = 0u;
+    if (n_in > 0u) {
+        active = (vx_lpred_t *)vx_arena_alloc(a, (size_t)n_in * sizeof(*active));
+        if (!active) return VX_ERR_OOM;
+        for (uint32_t i = 0; i < n_in; ++i) {
+            if (incoming[i].kind == VX_PRED_CONST_BOOL && incoming[i].const_val) continue;
+            active[n_active++] = incoming[i];
+        }
     }
 
-    char line_body[384];
-    if (is_root) {
-        snprintf(line_body, sizeof(line_body), "%s", left_str);
-    } else {
-        snprintf(line_body, sizeof(line_body), "%s%s%s",
-                 prefix, is_last ? "└─ " : "├─ ", left_str);
+    if (node_in->kind == VX_LOP_FILTER) {
+        /* Merge consecutive filters and push combined conjuncts downward */
+        const vx_lfilter_cfg_t *fc = (const vx_lfilter_cfg_t *)node_in->node_cfg;
+        if (!fc) return VX_ERR_INVALID;
+        vx_status_t st = vx_append_preds(a, &active, &n_active, fc->preds, fc->n_preds);
+        if (st != VX_OK) return st;
+        return vx_pass_pushdown_preds(a, node_in->left, active, n_active, out_node);
     }
 
-    /* Align right_str around column 51 */
-    size_t body_len = strlen(line_body);
-    size_t pad_target = 51;
-    size_t pad = (body_len < pad_target) ? (pad_target - body_len) : 2;
+    vx_lplan_t *node = NULL;
+    vx_status_t st   = vx_clone_lplan_node(a, node_in, &node);
+    if (st != VX_OK) return st;
 
-    int written = snprintf(buf + *off, cap - *off, "%s%*s%s\n",
-                           line_body, (int)pad, "", right_str);
-    if (written > 0) {
-        *off += (size_t)written;
-        if (*off >= cap) *off = cap - 1;
+    switch (node->kind) {
+    case VX_LOP_SCAN: {
+        vx_lscan_cfg_t *sc = (vx_lscan_cfg_t *)node->node_cfg;
+        if (!sc) return VX_ERR_INVALID;
+        if (sc->n_pushed_preds > 0u && sc->pushed_preds) {
+            vx_lpred_t *orig_p = sc->pushed_preds;
+            uint32_t    orig_n = sc->n_pushed_preds;
+            sc->pushed_preds   = NULL;
+            sc->n_pushed_preds = 0u;
+            st = vx_append_preds(a, &sc->pushed_preds, &sc->n_pushed_preds, orig_p, orig_n);
+            if (st != VX_OK) return st;
+        }
+        st = vx_append_preds(a, &sc->pushed_preds, &sc->n_pushed_preds, active, n_active);
+        if (st != VX_OK) return st;
+
+        if (vx_preds_are_contradictory(sc->pushed_preds, sc->n_pushed_preds)) {
+            sc->short_circuit_empty = true;
+        }
+        *out_node = node;
+        return VX_OK;
     }
 
-    /* Prepare prefix for children */
-    char next_prefix[128];
-    if (is_root) {
-        next_prefix[0] = '\0';
-    } else {
-        snprintf(next_prefix, sizeof(next_prefix), "%s%s",
-                 prefix, is_last ? "   " : "│  ");
+    case VX_LOP_PROJECT: {
+        /* Push predicates that reference ONLY pass-through projected columns; remap indices */
+        const vx_lproject_cfg_t *pc = (const vx_lproject_cfg_t *)node->node_cfg;
+        if (!pc) return VX_ERR_INVALID;
+        vx_lpred_t *push = n_active ? (vx_lpred_t *)vx_arena_alloc(a, (size_t)n_active * sizeof(*push)) : NULL;
+        vx_lpred_t *stay = n_active ? (vx_lpred_t *)vx_arena_alloc(a, (size_t)n_active * sizeof(*stay)) : NULL;
+        if (n_active && (!push || !stay)) return VX_ERR_OOM;
+
+        uint32_t n_push = 0u, n_stay = 0u;
+        for (uint32_t i = 0; i < n_active; ++i) {
+            vx_lpred_t p = active[i];
+            if (p.kind == VX_PRED_CONST_BOOL && !p.const_val) {
+                push[n_push++] = p;
+            } else if ((p.kind == VX_PRED_CMP_LIT || p.kind == VX_PRED_IS_NULL ||
+                        p.kind == VX_PRED_IS_NOTNULL) &&
+                       p.col_idx < pc->n_out_cols && pc->in_col_map &&
+                       pc->in_col_map[p.col_idx] != UINT32_MAX) {
+                uint32_t mapped = pc->in_col_map[p.col_idx];
+                p.col_idx       = mapped;
+                vx_cm_clear(&p.cols_used);
+                vx_cm_set(&p.cols_used, mapped);
+                push[n_push++] = p;
+            } else {
+                stay[n_stay++] = p;
+            }
+        }
+
+        st = vx_pass_pushdown_preds(a, node->left, push, n_push, &node->left);
+        if (st != VX_OK) return st;
+        return vx_wrap_filter(a, node, stay, n_stay, out_node);
     }
 
-    if (node->left && node->right) {
-        vx_format_explain_recursive(node->left, next_prefix, strlen(next_prefix),
-                                    false, false, buf, cap, off);
-        vx_format_explain_recursive(node->right, next_prefix, strlen(next_prefix),
-                                    true, false, buf, cap, off);
-    } else if (node->left) {
-        vx_format_explain_recursive(node->left, next_prefix, strlen(next_prefix),
-                                    true, false, buf, cap, off);
-    } else if (node->right) {
-        vx_format_explain_recursive(node->right, next_prefix, strlen(next_prefix),
-                                    true, false, buf, cap, off);
+    case VX_LOP_JOIN: {
+        /* Split conjuncts into Left-only, Right-only (INNER only), and post-join residuals */
+        const vx_ljoin_cfg_t *jc = (const vx_ljoin_cfg_t *)node->node_cfg;
+        if (!jc) return VX_ERR_INVALID;
+        vx_colmask_t left_mask, right_mask;
+        vx_cm_clear(&left_mask);
+        vx_cm_clear(&right_mask);
+        for (uint32_t c = 0; c < jc->left_ncols; ++c) vx_cm_set(&left_mask, c);
+        for (uint32_t c = 0; c < jc->right_ncols; ++c) vx_cm_set(&right_mask, jc->left_ncols + c);
+
+        vx_lpred_t *to_l = n_active ? (vx_lpred_t *)vx_arena_alloc(a, (size_t)n_active * sizeof(*to_l)) : NULL;
+        vx_lpred_t *to_r = n_active ? (vx_lpred_t *)vx_arena_alloc(a, (size_t)n_active * sizeof(*to_r)) : NULL;
+        vx_lpred_t *stay = n_active ? (vx_lpred_t *)vx_arena_alloc(a, (size_t)n_active * sizeof(*stay)) : NULL;
+        if (n_active && (!to_l || !to_r || !stay)) return VX_ERR_OOM;
+
+        uint32_t n_l = 0u, n_r = 0u, n_s = 0u;
+        for (uint32_t i = 0; i < n_active; ++i) {
+            vx_lpred_t p = active[i];
+            if (p.kind != VX_PRED_CONST_BOOL && vx_cm_count(&p.cols_used) > 0u &&
+                vx_cm_subset(&p.cols_used, &left_mask)) {
+                to_l[n_l++] = p;
+            } else if (jc->join_type == VX_JOIN_INNER && p.kind != VX_PRED_CONST_BOOL &&
+                       vx_cm_count(&p.cols_used) > 0u &&
+                       vx_cm_subset(&p.cols_used, &right_mask)) {
+                /* Shift right-side column indices down by jc->left_ncols */
+                if (p.kind == VX_PRED_CMP_LIT || p.kind == VX_PRED_IS_NULL ||
+                    p.kind == VX_PRED_IS_NOTNULL) {
+                    p.col_idx -= jc->left_ncols;
+                }
+                vx_colmask_t shifted;
+                vx_cm_clear(&shifted);
+                for (uint32_t c = 0; c < jc->right_ncols; ++c) {
+                    if (vx_cm_test(&p.cols_used, jc->left_ncols + c)) vx_cm_set(&shifted, c);
+                }
+                p.cols_used  = shifted;
+                to_r[n_r++]  = p;
+            } else {
+                stay[n_s++] = p;
+            }
+        }
+
+        st = vx_pass_pushdown_preds(a, node->left, to_l, n_l, &node->left);
+        if (st == VX_OK) st = vx_pass_pushdown_preds(a, node->right, to_r, n_r, &node->right);
+        if (st != VX_OK) return st;
+        return vx_wrap_filter(a, node, stay, n_s, out_node);
+    }
+
+    case VX_LOP_SORT: {
+        /* Filters commute cleanly below SORT (never below SLICE/TOPK/AGG) */
+        st = vx_pass_pushdown_preds(a, node->left, active, n_active, &node->left);
+        if (st != VX_OK) return st;
+        *out_node = node;
+        return VX_OK;
+    }
+
+    default: {
+        /* SLICE, TOPK, AGG are pushdown barriers (HAVING filters stay above AGG) */
+        st = vx_pass_pushdown_preds(a, node->left, NULL, 0u, &node->left);
+        if (st != VX_OK) return st;
+        return vx_wrap_filter(a, node, active, n_active, out_node);
+    }
     }
 }
 
-vx_status_t vx_plan_format_explain(const vx_pnode_t *root, char *buf, size_t buf_cap) {
-    if (!root || !buf || buf_cap == 0) return VX_ERR_INVALID;
-    buf[0] = '\0';
-    size_t off = 0;
-    char prefix[128] = {0};
-    vx_format_explain_recursive(root, prefix, 0, true, true, buf, buf_cap, &off);
+/* Pass 2: Top-Down Projection Pushdown (computes required_cols + Scan eager_cols) */
+static void vx_pass_pushdown_proj(vx_lplan_t *node, vx_colmask_t req) {
+    if (!node) return;
+    node->required_cols = req;
+
+    switch (node->kind) {
+    case VX_LOP_SCAN: {
+        vx_lscan_cfg_t *sc = (vx_lscan_cfg_t *)node->node_cfg;
+        vx_cm_clear(&sc->eager_cols);
+        for (uint32_t i = 0; i < sc->n_pushed_preds; ++i) {
+            vx_cm_or(&sc->eager_cols, &sc->pushed_preds[i].cols_used);
+        }
+        vx_cm_or(&node->required_cols, &sc->eager_cols);
+        break;
+    }
+    case VX_LOP_FILTER: {
+        const vx_lfilter_cfg_t *fc = (const vx_lfilter_cfg_t *)node->node_cfg;
+        for (uint32_t i = 0; i < fc->n_preds; ++i) vx_cm_or(&req, &fc->preds[i].cols_used);
+        vx_pass_pushdown_proj(node->left, req);
+        break;
+    }
+    case VX_LOP_PROJECT: {
+        const vx_lproject_cfg_t *pc = (const vx_lproject_cfg_t *)node->node_cfg;
+        vx_colmask_t child_req = pc->expr_cols;
+        if (pc->in_col_map) {
+            for (uint32_t c = 0; c < pc->n_out_cols; ++c) {
+                if (pc->in_col_map[c] != UINT32_MAX) vx_cm_set(&child_req, pc->in_col_map[c]);
+            }
+        }
+        vx_pass_pushdown_proj(node->left, child_req);
+        break;
+    }
+    case VX_LOP_JOIN: {
+        const vx_ljoin_cfg_t *jc = (const vx_ljoin_cfg_t *)node->node_cfg;
+        vx_colmask_t lreq, rreq;
+        vx_cm_clear(&lreq);
+        vx_cm_clear(&rreq);
+        for (uint32_t k = 0; k < jc->n_keys; ++k) {
+            vx_cm_set(&lreq, jc->left_keys[k]);
+            vx_cm_set(&rreq, jc->right_keys[k]);
+        }
+        for (uint32_t c = 0; c < jc->left_ncols; ++c) {
+            if (vx_cm_test(&req, c)) vx_cm_set(&lreq, c);
+        }
+        for (uint32_t c = 0; c < jc->right_ncols; ++c) {
+            if (vx_cm_test(&req, jc->left_ncols + c)) vx_cm_set(&rreq, c);
+        }
+        vx_pass_pushdown_proj(node->left, lreq);
+        vx_pass_pushdown_proj(node->right, rreq);
+        break;
+    }
+    case VX_LOP_AGG: {
+        const vx_lagg_cfg_t *ac = (const vx_lagg_cfg_t *)node->node_cfg;
+        vx_colmask_t creq;
+        vx_cm_clear(&creq);
+        for (uint32_t k = 0; k < ac->n_keys; ++k) vx_cm_set(&creq, ac->key_cols[k]);
+        for (uint32_t a = 0; a < ac->n_aggs; ++a) {
+            if (ac->aggs[a].kind != VX_AGG_COUNT_STAR) vx_cm_set(&creq, ac->aggs[a].table_col_idx);
+        }
+        vx_pass_pushdown_proj(node->left, creq);
+        break;
+    }
+    case VX_LOP_SORT: {
+        const vx_lsort_cfg_t *sc = (const vx_lsort_cfg_t *)node->node_cfg;
+        for (uint32_t k = 0; k < sc->n_keys; ++k) vx_cm_set(&req, sc->key_cols[k]);
+        vx_pass_pushdown_proj(node->left, req);
+        break;
+    }
+    case VX_LOP_SLICE:
+        vx_pass_pushdown_proj(node->left, req);
+        break;
+    case VX_LOP_TOPK: {
+        const vx_ltopk_cfg_t *tc = (const vx_ltopk_cfg_t *)node->node_cfg;
+        for (uint32_t k = 0; k < tc->sort.n_keys; ++k) vx_cm_set(&req, tc->sort.key_cols[k]);
+        vx_pass_pushdown_proj(node->left, req);
+        break;
+    }
+    }
+}
+
+/* ============================================================================
+ * 4. Cost-Based Access Path Selection (PK / Secondary Hash / ART / TableScan)
+ * ============================================================================ */
+static double vx_estimate_pred_selectivity(const vx_lpred_t *preds, uint32_t n_preds,
+                                           uint32_t chunks_total, uint32_t chunks_kept) {
+    if (n_preds == 0u) return 1.0;
+    double sel = 1.0;
+
+    for (uint32_t i = 0; i < n_preds; ++i) {
+        const vx_lpred_t *p = &preds[i];
+        if (p->kind == VX_PRED_CONST_BOOL) {
+            if (!p->const_val) return 0.0;
+            continue;
+        }
+        if (p->kind == VX_PRED_IS_NULL)    { sel *= 0.05; continue; }
+        if (p->kind == VX_PRED_IS_NOTNULL) { sel *= 0.95; continue; }
+        if (p->kind == VX_PRED_GENERAL)    { sel *= 0.50; continue; }
+
+        switch (p->op) {
+        case VX_CMP_EQ: sel *= (p->lit.type == VX_TYPE_BOOL) ? 0.50 : 0.01; break;
+        case VX_CMP_NE: sel *= 0.90; break;
+        case VX_CMP_LT:
+        case VX_CMP_LE:
+        case VX_CMP_GT:
+        case VX_CMP_GE: sel *= 0.25; break;
+        }
+    }
+
+    /* Cap selectivity by empirical zone-map survival ratio */
+    if (chunks_total > 0u) {
+        double z_ratio = (double)chunks_kept / (double)chunks_total;
+        if (z_ratio < sel) sel = z_ratio;
+    }
+    return sel;
+}
+
+static vx_access_choice_t vx_choose_access_path(const vx_lscan_cfg_t *sc,
+                                                const vx_plan_table_meta_t *tmeta,
+                                                bool disable_indexes) {
+    vx_access_choice_t best;
+    memset(&best, 0, sizeof(best));
+
+    const vx_table_state_t *ts = tmeta ? tmeta->state : NULL;
+    best.total_col_count       = ts ? ts->ncols : sc->table_ncols;
+    best.eager_col_count       = vx_cm_count(&sc->eager_cols);
+
+    if (sc->short_circuit_empty) {
+        best.path = VX_ACCESS_EMPTY;
+        return best;
+    }
+
+    uint32_t       total_chunks = 0u;
+    const uint64_t live_rows    = vx_table_live_rows(ts, &total_chunks);
+    const uint32_t kept_chunks  = vx_count_surviving_chunks(ts, sc->pushed_preds,
+                                                            sc->n_pushed_preds, &total_chunks);
+    best.chunks_total           = total_chunks;
+    best.chunks_after_zmap      = kept_chunks;
+
+    if (live_rows == 0ULL || kept_chunks == 0u) {
+        best.path = VX_ACCESS_EMPTY;
+        return best;
+    }
+
+    /* Baseline: Morsel SIMD TableScan over zone-map-surviving chunks */
+    double seq_sel    = vx_estimate_pred_selectivity(sc->pushed_preds, sc->n_pushed_preds,
+                                                     total_chunks, kept_chunks);
+    uint64_t seq_rows = (uint64_t)ceil((double)live_rows * seq_sel);
+    if (seq_rows < 1ULL) seq_rows = 1ULL;
+    if (seq_rows > live_rows) seq_rows = live_rows;
+
+    /* Cost scales with chunks scanned and fraction of eager columns read */
+    double col_factor = (best.total_col_count > 0u)
+                            ? (0.25 + 0.75 * ((double)best.eager_col_count / (double)best.total_col_count))
+                            : 1.0;
+    double seq_cost   = (double)kept_chunks * VX_COST_SEQ_CHUNK * col_factor;
+
+    best.path            = VX_ACCESS_TABLE_SCAN;
+    best.est_selectivity = seq_sel;
+    best.est_rows        = seq_rows;
+    best.est_cost        = seq_cost;
+
+    if (disable_indexes || !ts) return best;
+
+    /* Rule 1: Primary Key Point Lookup (pk == lit) -> always O(1) */
+    if (ts->pk_col_idx != UINT32_MAX) {
+        for (uint32_t i = 0; i < sc->n_pushed_preds; ++i) {
+            const vx_lpred_t *p = &sc->pushed_preds[i];
+            if (p->kind == VX_PRED_CMP_LIT && p->op == VX_CMP_EQ &&
+                p->col_idx == ts->pk_col_idx) {
+                best.path            = VX_ACCESS_PK_POINT;
+                best.index_name      = "PRIMARY";
+                best.est_selectivity = 1.0 / (double)live_rows;
+                best.est_rows        = 1ULL;
+                best.est_cost        = VX_COST_PK_POINT;
+                return best;
+            }
+        }
+    }
+
+    /* Rule 2 & 3: Evaluate all registered M16 Secondary Indexes (Hash & ART) */
+    const uint32_t n_cold = ts->n_cold ? ts->n_cold : 1u;
+    for (uint32_t idx_i = 0; idx_i < tmeta->n_indexes; ++idx_i) {
+        const vx_man_index_def_t *id = &tmeta->indexes[idx_i];
+        if (!id->col_ids || id->ncols == 0u) continue;
+        const bool is_unique = (id->flags & VX_IDX_FLAG_UNIQUE) != 0u;
+        const bool is_art    = (id->flags & VX_IDX_FLAG_ART) != 0u;
+        const bool is_hash   = (id->flags & VX_IDX_FLAG_HASH) != 0u || (!is_art && is_unique);
+
+        /* Count leading equality-constrained index key columns */
+        uint32_t eq_prefix = 0u;
+        while (eq_prefix < id->ncols) {
+            uint32_t key_col = id->col_ids[eq_prefix];
+            bool col_eq = false;
+            for (uint32_t i = 0; i < sc->n_pushed_preds; ++i) {
+                const vx_lpred_t *p = &sc->pushed_preds[i];
+                if (p->kind == VX_PRED_CMP_LIT && p->col_idx == key_col && p->op == VX_CMP_EQ) {
+                    col_eq = true;
+                    break;
+                }
+            }
+            if (!col_eq) break;
+            eq_prefix++;
+        }
+
+        const bool full_eq = (eq_prefix == id->ncols);
+        bool has_lo = false, has_hi = false;
+        if (eq_prefix < id->ncols) {
+            const uint32_t range_col = id->col_ids[eq_prefix];
+            for (uint32_t i = 0; i < sc->n_pushed_preds; ++i) {
+                const vx_lpred_t *p = &sc->pushed_preds[i];
+                if (p->kind != VX_PRED_CMP_LIT || p->col_idx != range_col) continue;
+                if (p->op == VX_CMP_GT || p->op == VX_CMP_GE) has_lo = true;
+                if (p->op == VX_CMP_LT || p->op == VX_CMP_LE) has_hi = true;
+            }
+        }
+
+        /* Candidate A: Full-key Equality via Secondary Hash (or ART point lookup) */
+        if (full_eq && (is_hash || is_art)) {
+            uint64_t cand_rows = is_unique ? 1ULL : seq_rows;
+            double   cand_sel  = (double)cand_rows / (double)live_rows;
+            double   cand_cost = (double)n_cold * VX_COST_HASH_PROBE +
+                                 (double)cand_rows * VX_COST_RANDOM_ROW;
+
+            if ((is_unique || cand_sel < VX_SEL_HASH_THRESHOLD) && cand_cost < best.est_cost) {
+                best.path            = is_hash ? VX_ACCESS_SEC_HASH : VX_ACCESS_SEC_ART_RANGE;
+                best.index_id        = id->index_id;
+                best.index_name      = id->name;
+                best.est_selectivity = cand_sel;
+                best.est_rows        = cand_rows;
+                best.est_cost        = cand_cost;
+            }
+        }
+
+        /* Candidate B: Range / Prefix Scan via Secondary ART */
+        if (is_art && (has_lo || has_hi || (eq_prefix > 0u && !full_eq))) {
+            /* Closed interval [a..b] or prefix+range has tighter selectivity than half-open bound */
+            double range_sel = ((has_lo && has_hi) || (eq_prefix > 0u && (has_lo || has_hi)))
+                                   ? 0.015
+                                   : ((eq_prefix > 0u) ? 0.015 : 0.15);
+            if (total_chunks > 0u) {
+                double z_ratio = (double)kept_chunks / (double)total_chunks;
+                if (z_ratio < range_sel) range_sel = z_ratio;
+            }
+            uint64_t cand_rows = (uint64_t)ceil((double)live_rows * range_sel);
+            if (cand_rows < 1ULL) cand_rows = 1ULL;
+
+            double cand_cost = (double)n_cold * VX_COST_ART_TRAVERSE +
+                               (double)cand_rows * VX_COST_RANDOM_ROW;
+
+            bool under_sel_cap   = (range_sel < VX_SEL_ART_THRESHOLD);
+            bool under_fetch_cap = (cand_rows < (uint64_t)kept_chunks * 64ULL);
+
+            if (under_sel_cap && under_fetch_cap && cand_cost < best.est_cost) {
+                best.path            = VX_ACCESS_SEC_ART_RANGE;
+                best.index_id        = id->index_id;
+                best.index_name      = id->name;
+                best.est_selectivity = range_sel;
+                best.est_rows        = cand_rows;
+                best.est_cost        = cand_cost;
+            }
+        }
+    }
+
+    return best;
+}
+
+/* ============================================================================
+ * 5. Physical Plan Lowering (Top-K Fusion, Join Ordering & Cost Propagation)
+ * ============================================================================ */
+/* True if physical subtree emits rows in deterministic sort order */
+static bool vx_pnode_is_ordered(const vx_pnode_t *pn) {
+    if (!pn) return false;
+    if (pn->lop_kind == VX_LOP_SORT || pn->lop_kind == VX_LOP_TOPK) return true;
+    if (pn->lop_kind == VX_LOP_PROJECT || pn->lop_kind == VX_LOP_FILTER) {
+        return vx_pnode_is_ordered(pn->left);
+    }
+    return false;
+}
+
+static vx_status_t vx_build_physical_node(vx_arena_t *a, vx_lplan_t *node,
+                                          const vx_plan_table_meta_t *tables, uint32_t n_tables,
+                                          const vx_plan_opts_t *opts, bool *io_uses_grace,
+                                          vx_pnode_t **out_pnode) {
+    if (!node) { *out_pnode = NULL; return VX_OK; }
+
+    /* Rule: Fuse SLICE(SORT(child)) -> TOPK when (offset + limit) fits comfortably in work_mem */
+    if (node->kind == VX_LOP_SLICE && node->left && node->left->kind == VX_LOP_SORT) {
+        const vx_lslice_cfg_t *sl = (const vx_lslice_cfg_t *)node->node_cfg;
+        const vx_lsort_cfg_t  *so = (const vx_lsort_cfg_t *)node->left->node_cfg;
+        if (!sl || !so) return VX_ERR_INVALID;
+        if (sl->has_limit && sl->limit <= UINT64_MAX - sl->offset) {
+            uint64_t k_total = sl->offset + sl->limit;
+            size_t   wmem    = opts->work_mem_bytes ? opts->work_mem_bytes : (64u * 1024u * 1024u);
+            uint32_t rbytes  = node->avg_row_bytes ? node->avg_row_bytes : 32u;
+            uint64_t est_b   = (k_total <= UINT64_MAX / rbytes) ? (k_total * (uint64_t)rbytes) : UINT64_MAX;
+            if (k_total <= 1000000ULL && est_b <= (uint64_t)(wmem / 2u)) {
+                vx_ltopk_cfg_t *tc = (vx_ltopk_cfg_t *)vx_arena_calloc(a, 1u, sizeof(*tc));
+                if (!tc) return VX_ERR_OOM;
+                tc->sort       = *so;
+                tc->slice      = *sl;
+                node->kind     = VX_LOP_TOPK;
+                node->left     = node->left->left; /* bypass separate SORT node */
+                node->node_cfg = tc;
+            }
+        }
+    }
+
+    vx_pnode_t *pn = (vx_pnode_t *)vx_arena_calloc(a, 1u, sizeof(*pn));
+    if (!pn) return VX_ERR_OOM;
+    pn->lop_kind = node->kind;
+
+    switch (node->kind) {
+    case VX_LOP_SCAN: {
+        const vx_lscan_cfg_t       *sc    = (const vx_lscan_cfg_t *)node->node_cfg;
+        if (!sc) return VX_ERR_INVALID;
+        const vx_plan_table_meta_t *tmeta = vx_find_tmeta(tables, n_tables, sc->table_id);
+
+        pn->access          = vx_choose_access_path(sc, tmeta, opts->disable_indexes);
+        pn->est_rows        = pn->access.est_rows;
+        pn->est_cost        = pn->access.est_cost;
+        node->est_rows      = pn->est_rows;
+        node->avg_row_bytes = vx_table_avg_row_bytes(tmeta ? tmeta->state : NULL);
+
+        const char *tname = sc->table_name ? sc->table_name : "?";
+        switch (pn->access.path) {
+        case VX_ACCESS_EMPTY:
+            pn->op_name = "EmptyScan";
+            snprintf(pn->detail, sizeof(pn->detail), "%s, pruned=all", tname);
+            break;
+        case VX_ACCESS_PK_POINT:
+            pn->op_name = "PKLookup";
+            snprintf(pn->detail, sizeof(pn->detail), "%s, pk=O(1)", tname);
+            break;
+        case VX_ACCESS_SEC_HASH:
+            pn->op_name = "HashIdxScan";
+            snprintf(pn->detail, sizeof(pn->detail), "%s, idx=%s",
+                     tname, pn->access.index_name ? pn->access.index_name : "hash");
+            break;
+        case VX_ACCESS_SEC_ART_RANGE:
+            pn->op_name = "ARTScan";
+            snprintf(pn->detail, sizeof(pn->detail), "%s, idx=%s, sel=%.3f",
+                     tname, pn->access.index_name ? pn->access.index_name : "art",
+                     pn->access.est_selectivity);
+            break;
+        case VX_ACCESS_TABLE_SCAN:
+            pn->op_name = "TableScan";
+            snprintf(pn->detail, sizeof(pn->detail), "%s, zmap=%u/%u chunks, eager=%u/%u cols",
+                     tname, pn->access.chunks_after_zmap, pn->access.chunks_total,
+                     pn->access.eager_col_count, pn->access.total_col_count);
+            break;
+        }
+        break;
+    }
+
+    case VX_LOP_FILTER: {
+        vx_status_t st = vx_build_physical_node(a, node->left, tables, n_tables,
+                                                opts, io_uses_grace, &pn->left);
+        if (st != VX_OK) return st;
+
+        const vx_lfilter_cfg_t *fc = (const vx_lfilter_cfg_t *)node->node_cfg;
+        if (!fc || !pn->left) return VX_ERR_INVALID;
+        double sel          = vx_estimate_pred_selectivity(fc->preds, fc->n_preds, 0u, 0u);
+        pn->op_name         = "Filter";
+        pn->preserve_order  = vx_pnode_is_ordered(pn->left);
+        pn->est_rows        = (uint64_t)ceil((double)pn->left->est_rows * sel);
+        pn->est_cost        = pn->left->est_cost + (double)pn->left->est_rows * 0.0005;
+        node->est_rows      = pn->est_rows;
+        node->avg_row_bytes = node->left->avg_row_bytes;
+        snprintf(pn->detail, sizeof(pn->detail), "%u residual pred(s)", fc->n_preds);
+        break;
+    }
+
+    case VX_LOP_PROJECT: {
+        vx_status_t st = vx_build_physical_node(a, node->left, tables, n_tables,
+                                                opts, io_uses_grace, &pn->left);
+        if (st != VX_OK) return st;
+
+        const vx_lproject_cfg_t *pc = (const vx_lproject_cfg_t *)node->node_cfg;
+        if (!pc || !pn->left) return VX_ERR_INVALID;
+        pn->op_name         = "Project";
+        pn->preserve_order  = vx_pnode_is_ordered(pn->left);
+        pn->est_rows        = pn->left->est_rows;
+        pn->est_cost        = pn->left->est_cost + (double)pn->est_rows * 0.0002;
+        node->est_rows      = pn->est_rows;
+        node->avg_row_bytes = pc->n_out_cols * 8u;
+        snprintf(pn->detail, sizeof(pn->detail), "%u col(s)", pc->n_out_cols);
+        break;
+    }
+
+    case VX_LOP_JOIN: {
+        vx_status_t st = vx_build_physical_node(a, node->left, tables, n_tables,
+                                                opts, io_uses_grace, &pn->left);
+        if (st == VX_OK) {
+            st = vx_build_physical_node(a, node->right, tables, n_tables,
+                                        opts, io_uses_grace, &pn->right);
+        }
+        if (st != VX_OK) return st;
+
+        vx_ljoin_cfg_t *jc = (vx_ljoin_cfg_t *)node->node_cfg;
+        if (!jc || !pn->left || !pn->right) return VX_ERR_INVALID;
+        uint64_t l_rows  = pn->left->est_rows;
+        uint64_t r_rows  = pn->right->est_rows;
+        uint64_t l_unit  = (uint64_t)(node->left->avg_row_bytes + 24u);
+        uint64_t r_unit  = (uint64_t)(node->right->avg_row_bytes + 24u);
+        uint64_t l_bytes = (l_rows <= UINT64_MAX / l_unit) ? (l_rows * l_unit) : UINT64_MAX;
+        uint64_t r_bytes = (r_rows <= UINT64_MAX / r_unit) ? (r_rows * r_unit) : UINT64_MAX;
+
+        /* Swap INNER join inputs so the smaller side becomes HashJoinBuild */
+        if (jc->join_type == VX_JOIN_INNER && l_bytes < r_bytes) {
+            jc->swapped_build = true;
+            uint64_t tmp      = l_bytes;
+            l_bytes           = r_bytes;
+            r_bytes           = tmp;
+        }
+
+        size_t wmem = opts->work_mem_bytes ? opts->work_mem_bytes : (64u * 1024u * 1024u);
+        if ((double)r_bytes * 1.5 > (double)wmem) {
+            jc->use_grace_spill = true;
+            *io_uses_grace      = true;
+        }
+
+        pn->op_name = jc->use_grace_spill ? "GraceHashJoin" : "HashJoin";
+        if (jc->join_type == VX_JOIN_LEFT) {
+            pn->est_rows = l_rows;
+        } else if (jc->join_type == VX_JOIN_SEMI || jc->join_type == VX_JOIN_ANTI) {
+            pn->est_rows = (l_rows + 1ULL) / 2ULL;
+        } else {
+            uint64_t mn  = (l_rows < r_rows) ? l_rows : r_rows;
+            pn->est_rows = mn ? mn : 1ULL;
+        }
+
+        double spill_mul    = jc->use_grace_spill ? 2.4 : 1.0;
+        pn->est_cost        = pn->left->est_cost + pn->right->est_cost +
+                              ((double)(l_rows + r_rows) * 0.002 * spill_mul);
+        node->est_rows      = pn->est_rows;
+        node->avg_row_bytes = node->left->avg_row_bytes + node->right->avg_row_bytes;
+
+        const char *jtype = (jc->join_type == VX_JOIN_INNER) ? "INNER" :
+                            (jc->join_type == VX_JOIN_LEFT)  ? "LEFT"  :
+                            (jc->join_type == VX_JOIN_SEMI)  ? "SEMI"  : "ANTI";
+        snprintf(pn->detail, sizeof(pn->detail), "%s, build=%s%s",
+                 jtype, jc->swapped_build ? "left" : "right",
+                 jc->use_grace_spill ? ", spill=64p" : "");
+        break;
+    }
+
+    case VX_LOP_AGG: {
+        vx_status_t st = vx_build_physical_node(a, node->left, tables, n_tables,
+                                                opts, io_uses_grace, &pn->left);
+        if (st != VX_OK) return st;
+
+        const vx_lagg_cfg_t *ac = (const vx_lagg_cfg_t *)node->node_cfg;
+        if (!ac || !pn->left) return VX_ERR_INVALID;
+        pn->op_name         = "HashAgg";
+        pn->est_rows        = (ac->n_keys == 0u) ? 1ULL : ((pn->left->est_rows + 9ULL) / 10ULL);
+        pn->est_cost        = pn->left->est_cost + (double)pn->left->est_rows * 0.0015;
+        node->est_rows      = pn->est_rows;
+        node->avg_row_bytes = (ac->n_keys + ac->n_aggs) * 16u;
+        snprintf(pn->detail, sizeof(pn->detail), "keys=%u, aggs=%u", ac->n_keys, ac->n_aggs);
+        break;
+    }
+
+    case VX_LOP_SORT: {
+        vx_status_t st = vx_build_physical_node(a, node->left, tables, n_tables,
+                                                opts, io_uses_grace, &pn->left);
+        if (st != VX_OK) return st;
+
+        const vx_lsort_cfg_t *so = (const vx_lsort_cfg_t *)node->node_cfg;
+        if (!so || !pn->left) return VX_ERR_INVALID;
+        uint64_t n          = pn->left->est_rows;
+        double   nlog       = (n > 1ULL) ? ((double)n * log2((double)n)) : 1.0;
+        pn->op_name         = "ExternalSort";
+        pn->preserve_order  = true;
+        pn->est_rows        = n;
+        pn->est_cost        = pn->left->est_cost + nlog * 0.0005;
+        node->est_rows      = pn->est_rows;
+        node->avg_row_bytes = node->left->avg_row_bytes;
+        snprintf(pn->detail, sizeof(pn->detail), "keys=%u%s%s",
+                 so->n_keys,
+                 so->primary_key_name ? ", " : "",
+                 so->primary_key_name ? so->primary_key_name : "");
+        break;
+    }
+
+    case VX_LOP_SLICE: {
+        vx_status_t st = vx_build_physical_node(a, node->left, tables, n_tables,
+                                                opts, io_uses_grace, &pn->left);
+        if (st != VX_OK) return st;
+
+        vx_lslice_cfg_t *sl = (vx_lslice_cfg_t *)node->node_cfg;
+        if (!sl || !pn->left) return VX_ERR_INVALID;
+        sl->preserve_order  = vx_pnode_is_ordered(pn->left);
+        pn->preserve_order  = sl->preserve_order;
+        uint64_t rem        = (pn->left->est_rows > sl->offset) ? (pn->left->est_rows - sl->offset) : 0ULL;
+        pn->op_name         = "Slice";
+        pn->est_rows        = (sl->has_limit && sl->limit < rem) ? sl->limit : rem;
+        pn->est_cost        = pn->left->est_cost;
+        node->est_rows      = pn->est_rows;
+        node->avg_row_bytes = node->left->avg_row_bytes;
+        if (sl->has_limit) {
+            snprintf(pn->detail, sizeof(pn->detail), "offset=%llu, limit=%llu%s",
+                     (unsigned long long)sl->offset, (unsigned long long)sl->limit,
+                     sl->preserve_order ? ", serial" : "");
+        } else {
+            snprintf(pn->detail, sizeof(pn->detail), "offset=%llu%s",
+                     (unsigned long long)sl->offset,
+                     sl->preserve_order ? ", serial" : "");
+        }
+        break;
+    }
+
+    case VX_LOP_TOPK: {
+        vx_status_t st = vx_build_physical_node(a, node->left, tables, n_tables,
+                                                opts, io_uses_grace, &pn->left);
+        if (st != VX_OK) return st;
+
+        const vx_ltopk_cfg_t *tc = (const vx_ltopk_cfg_t *)node->node_cfg;
+        if (!tc || !pn->left) return VX_ERR_INVALID;
+        uint64_t k_tot      = tc->slice.offset + tc->slice.limit;
+        double   logk       = (k_tot > 1ULL) ? log2((double)k_tot) : 1.0;
+        pn->op_name         = "TopK";
+        pn->preserve_order  = true;
+        pn->est_rows        = (tc->slice.limit < pn->left->est_rows)
+                                  ? tc->slice.limit : pn->left->est_rows;
+        pn->est_cost        = pn->left->est_cost + (double)pn->left->est_rows * logk * 0.0002;
+        node->est_rows      = pn->est_rows;
+        node->avg_row_bytes = node->left->avg_row_bytes;
+        snprintf(pn->detail, sizeof(pn->detail), "limit=%llu, offset=%llu%s%s",
+                 (unsigned long long)tc->slice.limit, (unsigned long long)tc->slice.offset,
+                 tc->sort.primary_key_name ? ", sort=" : "",
+                 tc->sort.primary_key_name ? tc->sort.primary_key_name : "");
+        break;
+    }
+    }
+
+    *out_pnode = pn;
+    return VX_OK;
+}
+
+/* ============================================================================
+ * 6. Public Entry Points & `?` Explain Tree Formatter
+ * ============================================================================ */
+vx_status_t vx_plan_optimize(vx_lplan_t *logical_root,
+                             const vx_plan_table_meta_t *tables, uint32_t n_tables,
+                             const vx_plan_opts_t *opts, vx_plan_result_t *out_plan) {
+    if (!logical_root || !out_plan) return VX_ERR_INVALID;
+    memset(out_plan, 0, sizeof(*out_plan));
+
+    vx_plan_opts_t def_opts = {
+        .work_mem_bytes  = 64u * 1024u * 1024u,
+        .disable_indexes = false,
+        .explain_only    = false
+    };
+    const vx_plan_opts_t *o = opts ? opts : &def_opts;
+
+    vx_arena_t *arena = vx_arena_create(16u * 1024u, 256u * 1024u, 0u);
+    if (!arena) return VX_ERR_OOM;
+
+    /* Pass 1: Constant folding + Predicate Pushdown (cloning IR into plan_arena) */
+    vx_lplan_t *rewritten = NULL;
+    vx_status_t st        = vx_pass_pushdown_preds(arena, logical_root, NULL, 0u, &rewritten);
+    if (st != VX_OK || !rewritten) {
+        vx_owner_release(&arena->hdr);
+        return (st != VX_OK) ? st : VX_ERR_INVALID;
+    }
+
+    /* Pass 2: Top-Down Projection Pushdown + Late-Materialization Eager Column Split */
+    vx_colmask_t root_req = vx_cm_count(&logical_root->required_cols) > 0u
+                                ? logical_root->required_cols
+                                : rewritten->required_cols;
+    vx_pass_pushdown_proj(rewritten, root_req);
+
+    /* Pass 3: Bottom-Up Cost Model, Top-K Fusion, Join Ordering & Physical Tree */
+    vx_pnode_t *proot      = NULL;
+    bool        uses_grace = false;
+    st = vx_build_physical_node(arena, rewritten, tables, n_tables, o, &uses_grace, &proot);
+    if (st != VX_OK) {
+        vx_owner_release(&arena->hdr);
+        return st;
+    }
+
+    out_plan->root            = proot;
+    out_plan->opt_logical     = rewritten;
+    out_plan->uses_grace_join = uses_grace;
+    out_plan->plan_arena      = arena;
     return VX_OK;
 }
 
 void vx_plan_destroy(vx_plan_result_t *plan) {
     if (!plan) return;
-    if (plan->plan_arena) {
-        vx_owner_release(&plan->plan_arena->hdr);
-        plan->plan_arena = NULL;
+    if (plan->plan_arena) vx_owner_release(&plan->plan_arena->hdr);
+    memset(plan, 0, sizeof(*plan));
+}
+
+/* --- Bounded Box-Drawing Formatter for `?` Explain Plans --- */
+typedef struct vx_fmt_cur {
+    char  *buf;
+    size_t cap;
+    size_t pos;
+    bool   truncated;
+} vx_fmt_cur_t;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+static void vx_fmt_append(vx_fmt_cur_t *c, const char *fmt, ...) {
+    if (c->pos >= c->cap) { c->truncated = true; return; }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(c->buf + c->pos, c->cap - c->pos, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if ((size_t)n >= c->cap - c->pos) {
+        c->pos       = c->cap - 1u;
+        c->truncated = true;
+    } else {
+        c->pos += (size_t)n;
     }
-    plan->root        = NULL;
-    plan->pipelines   = NULL;
-    plan->n_pipelines = 0;
+}
+
+static void vx_fmt_node_rec(vx_fmt_cur_t *c, const vx_pnode_t *pn,
+                            bool *ancestor_last, uint32_t depth, bool is_last) {
+    if (!pn) return;
+
+    /* Prefix indentation */
+    if (depth > 0u) {
+        for (uint32_t d = 1u; d < depth; ++d) {
+            vx_fmt_append(c, ancestor_last[d] ? "   " : "\xE2\x94\x82  "); /* "│  " */
+        }
+        vx_fmt_append(c, is_last ? "\xE2\x94\x94\xE2\x94\x80 "  /* "└─ " */
+                                 : "\xE2\x94\x9C\xE2\x94\x80 "); /* "├─ " */
+    }
+
+    /* Operator header + detail + cost annotation */
+    if (pn->detail[0]) {
+        vx_fmt_append(c, "%s (%s)  [est_rows=%llu, cost=%.1f]\n",
+                      pn->op_name ? pn->op_name : "Op",
+                      pn->detail,
+                      (unsigned long long)pn->est_rows,
+                      pn->est_cost);
+    } else {
+        vx_fmt_append(c, "%s  [est_rows=%llu, cost=%.1f]\n",
+                      pn->op_name ? pn->op_name : "Op",
+                      (unsigned long long)pn->est_rows,
+                      pn->est_cost);
+    }
+
+    if (depth >= 63u) return;
+    ancestor_last[depth] = is_last;
+
+    if (pn->left && pn->right) {
+        vx_fmt_node_rec(c, pn->left,  ancestor_last, depth + 1u, false);
+        vx_fmt_node_rec(c, pn->right, ancestor_last, depth + 1u, true);
+    } else if (pn->left) {
+        vx_fmt_node_rec(c, pn->left,  ancestor_last, depth + 1u, true);
+    } else if (pn->right) {
+        vx_fmt_node_rec(c, pn->right, ancestor_last, depth + 1u, true);
+    }
+}
+
+vx_status_t vx_plan_format_explain(const vx_pnode_t *root, char *buf, size_t buf_cap) {
+    if (!root || !buf || buf_cap == 0u) return VX_ERR_INVALID;
+    buf[0] = '\0';
+
+    vx_fmt_cur_t cur = { .buf = buf, .cap = buf_cap, .pos = 0u, .truncated = false };
+    bool         ancestor_last[64] = { 0 };
+    vx_fmt_node_rec(&cur, root, ancestor_last, 0u, true);
+    return cur.truncated ? VX_ERR_OOM : VX_OK;
 }

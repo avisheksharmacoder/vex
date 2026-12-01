@@ -1,163 +1,108 @@
 # Vex Query Language (VQL) Reference
 
-The **Vex Query Language (VQL)** is a pipeline-oriented analytical query language designed to eliminate the SQL ceremony while matching the conciseness of Python slicing and functional chaining.
+The **Vex Query Language (VQL)** is a left-to-right pipeline analytical query language parsed directly in C ([src/vx_lexer.c](../src/vx_lexer.c), [src/vx_parser.c](../src/vx_parser.c)) with Pythonic slicing, optional `|` pipes, and compile-time safety guards.
 
 ---
 
 ## 1. Core Principles
 
-1. **Left-to-Right Pipelining**: Every query begins with a source table and flows left-to-right through projections, filters, joins, groupings, and sorts. There are no inverted `SELECT ... FROM ... WHERE` clauses.
-2. **Minimal Vocabulary**: Only 6 primary statement keywords exist:
-   * `table`
-   * `del`
-   * `sort`
-   * `by`
-   * `index`
-   * `unique`
-3. **Pythonic Slicing & Indexing**: Row indexing (`[42]`) and limits/offsets (`[:10]`, `[20:30]`) use identical semantics to Python lists.
-4. **Compile-Time Safety**: Accidental full-table updates or deletions are rejected by the grammar.
+1. **Left-to-Right Pipelining**: Queries start with a table identifier (or bound variable) and flow through filters, joins, projections, groupings, sorts, and slices—using either inline bracket/keyword notation or `|` stage separators.
+2. **Compact Keyword Core**: Primary statement keywords are `table`, `del`, `sort`, `by`, `index`, and `unique` *(plus modifiers/operators `and`/`&&`, `or`/`||`, `not`/`!`, `in`, `is`, `as`, `asc`, `desc`, `skip`, `offset`, `take`, `limit`, `key`, `true`, `false`, `null`, and catalog meta commands `tables` and `schema`)*.
+3. **Flexible Delimiters**: Schema definitions accept either `{ ... }` or `( ... )`; indexes accept `index tbl(col)` or `index(tbl.col)`.
+4. **Compile-Time Safety**: Bare `del users` and unqualified `users = {...}` are rejected at parse time; unguarded Cartesian joins are forbidden.
 
 ---
 
-## 2. Querying & Analytical Pipelines
+## 2. Querying, Expressions & Built-Ins
 
-### 2.1 Table Scans & Column Selection
-
-To scan an entire table:
+### 2.1 Scans, Projections & Pipes
 ```text
 users
-```
-
-To pick specific columns, provide comma-separated identifiers:
-```text
 users id, name, email
+orders | id, total: price * qty, tax: round(price * qty * 0.18, 2)
+orders id, subtotal: price * qty as net
 ```
 
-### 2.2 Computed Columns & Aliases
+* Commas inside projection lists select multiple expressions; aliases work with `alias: expr` or `expr as alias`.
 
-Expressions use standard arithmetic operators (`+`, `-`, `*`, `/`) and assign aliases using the `alias: expression` syntax:
-```text
-orders id, subtotal: price * qty, grand_total: (price * qty) * 1.18
-```
+### 2.2 Arithmetic, Predicates & Scalar Built-Ins
+* **Operators:** `+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `is null`, `is not null`, `and` / `&&`, `or` / `||`, `not` / `!`.
+* **Built-In Functions ([src/vx_builtin.c](../src/vx_builtin.c)):**
+  * `len(s)` $\to$ `i64`
+  * `lower(s)` / `upper(s)` $\to$ `str`
+  * `startswith(s, prefix)` / `contains(s, sub)` $\to$ `bool`
+  * `coalesce(a, b, ...)` $\to$ first non-null value
+  * `abs(x)` $\to$ `i64` or `f64`
+  * `round(x, digits)` $\to$ `f64`
 
 ---
 
-## 3. Filtering & Slicing
+## 3. Filtering, PK Lookups & Slicing
 
-Filters are specified inside square brackets `[...]` immediately following a table identifier or joined expression.
-
-### 3.1 Predicates
-* **Equality & Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=`
-* **Logical AND**: Represented by a comma inside brackets:
-  ```text
-  users[age >= 21, country == "IN"]
-  ```
-* **Logical OR & NOT**:
-  ```text
-  users[(country == "IN" or country == "US") and not is_banned]
-  ```
-* **Null Checking**:
-  ```text
-  users[phone != null, verified == true]
-  ```
-
-### 3.2 Slicing (Limits and Offsets)
-Slice rows using standard Python interval notation:
+### 3.1 Predicates (Inline `[...]` or Piped `|`)
 ```text
-users[:10]        # Limit 10 (rows 0 to 9)
-users[20:50]      # Offset 20, limit 30 (rows 20 to 49)
+users[age >= 21, country == "IN"]
+users | age >= 21 and (country == "IN" or country == "US") and not is_banned
+users[phone != null, name in ["Aarav", "Meera"]]
 ```
 
-### 3.3 Fast-Path Primary Key Lookup ($O(1)$)
-When an integer is supplied inside brackets for a table with a declared primary key, Vex bypasses the scan engine and executes an immediate $O(1)$ lookup via the sharded Robin Hood hash index:
+* Inside `[...]`, commas behave as logical `and`.
+
+### 3.2 O(1) Primary-Key Lookups
+When `[...]` contains an integer literal, string literal, or `$param` key target on a table with a primary key:
 ```text
 users[1042] name, email
+orders[$order_id] amount
+```
+`vx_plan.c` selects `VX_SOURCE_PK_POINT`, probing the 128-way hot Robin Hood index and cold segment Bloom/Robin Hood maps without scanning data chunks.
+
+### 3.3 Slicing, `skip` & `take`
+```text
+users[:10]                  # limit 10
+users[20:50]                # offset 20, limit 30
+users skip 20 take 30       # keyword form (also accepts offset / limit)
+users | skip 20 | take 30   # piped form
 ```
 
 ---
 
 ## 4. Joins
 
-Vex supports inner joins, left outer joins, and full outer joins using mathematical operator symbols.
-
 | Join Type | Operator | Example | Notes |
 | :--- | :---: | :--- | :--- |
-| **Inner Join** | `&` | `orders & users` | Auto-joins using declared Foreign Key |
-| **Left Outer Join** | `+` | `orders + users` | Unmatched left rows preserved |
+| **Inner Join** | `&` | `orders & users` | Auto-joins via declared `->` Foreign Key |
+| **Left Outer Join** | `+` | `orders + users(user_id == id)` | Shorthand `orders + users(user_id)` |
 | **Full Outer Join** | `++` | `orders ++ users(orders.uid == users.id)` | Unmatched rows preserved on both sides |
 
-### 4.1 Auto-Joins (Foreign Key Resolution)
-When tables have a declared foreign key relationship (`user_id: u64 -> users.id`), you do not need to specify the join condition:
-```text
-orders & users
-```
-Vex automatically maps `orders.user_id == users.id`. If no foreign key exists, omitting the condition is rejected at parse time to prevent unintentional Cartesian products.
-
-### 4.2 Explicit Join Conditions
-When joining arbitrary tables or multiple candidate keys:
-```text
-orders + users(user_id == id)
-payments & orders(order_ref == code)
-```
+Without a declared FK (`-> target.col`), omitting `(lcol == rcol)` is rejected at parse time.
 
 ---
 
-## 5. Grouping & Aggregations
+## 5. Grouping, Aggregations & Sorting
 
-Group-by queries use the `by` keyword, followed by grouping columns and an aggregation block in braces `{...}`.
-
+### 5.1 Grouping & Aggregates
 ```text
-orders by user_id { count(), total_spent: sum(amount), avg_spent: avg(amount) }
+orders by user_id { n: count(), total: sum(amount), avg_amt: avg(amount) }
+orders by country, status { n: count(), rev: sum(amount) } [rev > 5000.0]
+users by country, city    # distinct combinations
+orders | sum(amount)      # single-item aggregate shorthand
 ```
 
-### 5.1 Supported Aggregates
+Supported aggregate functions: `count()`, `sum(col)`, `avg(col)`, `min(col)`, `max(col)`.
 
-| Function | Description |
-| :--- | :--- |
-| `count()` | Number of matching rows in group |
-| `sum(col)` | Sum of column values (64-bit int or float) |
-| `avg(col)` | Arithmetic mean (returns float) |
-| `min(col)` | Minimum value found in group |
-| `max(col)` | Maximum value found in group |
-
-### 5.2 Multi-Column Grouping
-```text
-orders by country, status { n: count(), revenue: sum(amount) }
-```
-
-### 5.3 Distinct Queries
-Using `by` without an aggregation block yields unique combinations of the specified columns:
-```text
-users by country, city
-```
-
-### 5.4 Post-Aggregation Filtering ("HAVING")
-Filter aggregate results by appending bracket predicates after the aggregation block:
-```text
-orders by user_id { total: sum(amount) } [total > 5000.0]
-```
-
----
-
-## 6. Sorting
-
-Sort results using the `sort` keyword. Prepend a minus sign (`-`) to sort descending:
-
+### 5.2 Sorting & Top-K Fusion
 ```text
 users sort age, -salary
-```
-
-Sorts chain naturally with projections and slicing:
-```text
+users sort age asc, salary desc
 orders by user_id { rev: sum(amount) } sort -rev [:5]
 ```
+When `sort ...` feeds `[:k]` / `take k`, the cost optimizer fuses them into a bounded $O(N \log K)$ `TopK` sink.
 
 ---
 
-## 7. Multi-Statement Scripts & Binding
+## 6. Multi-Statement Bindings
 
-Break complex queries into readable steps by assigning intermediate results to identifiers:
-
+Bind intermediate queries cleanly instead of writing nested SQL subqueries:
 ```text
 top_spenders = orders by user_id { total: sum(amount) } [total > 1000]
 top_spenders & users name, total sort -total
@@ -165,118 +110,76 @@ top_spenders & users name, total sort -total
 
 ---
 
-## 8. Data Definition Language (DDL)
+## 7. DDL, Secondary Indexes & Meta Statements
 
-### 8.1 Creating Tables
+### 7.1 Creating Tables & Foreign Keys (`{...}` or `(...)`)
 ```text
 table users {
     id: u64 key,
     name: str,
     country: str,
-    age: i64,
-    created_at: u64
+    age: i64
 }
-```
 
-#### Foreign Keys
-Declare foreign key constraints using `-> target_table.target_column`:
-```text
-table orders {
+table orders (
     id: u64 key,
     user_id: u64 -> users.id,
     amount: f64,
     paid: bool
-}
+)
 ```
+Supported column types: `i64`, `u64` (required for `key`), `f64`, `bool`, `str`.
 
-#### Supported Types
-* `i64`: 64-bit signed integer
-* `u64`: 64-bit unsigned integer (valid as `key`)
-* `f64`: 64-bit IEEE double-precision float
-* `bool`: Boolean flag (`true` / `false`)
-* `str`: UTF-8 string (Umbra-style inline/arena)
+### 7.2 Secondary Indexes & Unique Constraints
+```text
+index orders(user_id)        # or: index(orders.user_id)
+unique users(name)           # or: unique(users.name)
+```
+Non-unique single-column indexes support equality (Robin Hood `.idx`) and ordered range scans (ART `.idx`); `unique` enforces duplicate-free commits across Hot + Cold tiers.
 
-### 8.2 Dropping Tables
+### 7.3 Dropping Tables & Catalog Inspection
 ```text
 del table orders
+tables
+schema
+schema users
 ```
 
 ---
 
-## 9. Mutations (DML)
+## 8. Mutations (DML) & REPL Transactions
 
-### 9.1 Insertions (`+=`)
-Insert single records or record lists:
 ```text
+# Insert & batch insert (+=)
 users += { id: 1, name: "Aarav", country: "IN", age: 28 }
-users += [
-    { id: 2, name: "Diya", country: "IN", age: 32 },
-    { id: 3, name: "John", country: "US", age: 45 }
-]
-```
+users += [{ id: 2, name: "Diya", country: "IN", age: 32 }]
 
-### 9.2 Upserts (`|=`)
-Insert or update existing primary keys:
-```text
+# Upsert (|=)
 users |= { id: 1, name: "Aarav", country: "IN", age: 29 }
-```
 
-### 9.3 Point Updates (`[key] =`)
-Update columns for a specific primary key:
-```text
+# Point update & piped update
 users[1] = { age: 30 }
-```
+users[id == 1] | age = 31
 
-### 9.4 Point Deletions (`del` or `-=`)
-```text
+# Point, filtered & full-slice deletes
 del users[1]
 users[1] -=
-```
-
-### 9.5 Filtered Deletions
-```text
 del users[age < 18]
+users[age < 18] | del
+del users[:]
 ```
+
+In the interactive CLI REPL (`python3 -m vex.cli repl <dir>`), `begin`, `commit`, and `rollback` control an interactive `db.tx()` session. From Python code, use `with db.tx():`.
 
 ---
 
-## 10. Safety Guards
+## 9. Safety Guards & Query Plan Inspection (`?`)
 
-To prevent accidental data loss in production environments, VQL enforces strict syntactic safeguards:
+* `del users` (without `[...]`) and `users = { age: 0 }` (without `[...]` / `[:]`) fail immediately at parse time.
+* Prefix any query with `?` to inspect the V2 cost-optimizer physical plan without executing it:
 
-1. **Bare `del table` is a syntax error**:
-   ```text
-   del users        # COMPILE ERROR: Must provide explicit predicate or slice [:]
-   del users[:]     # OK: Explicitly wipes table rows
-   ```
-2. **Unqualified bulk updates are prohibited**:
-   ```text
-   users = { age: 0 }     # COMPILE ERROR: Cannot overwrite whole table without slice
-   ```
-3. **Cartesian auto-joins are rejected**:
-   Attempting `table_a & table_b` without an explicit condition `(a.col == b.col)` or a declared foreign key schema triggers an immediate compile-time error.
-
----
-
-## 11. Query Plan Inspection (`?`)
-
-Prefix any query with `?` to generate an execution plan explanation without evaluating data:
-
-```text
-? orders[amount > 100] & users name, amount sort -amount [:10]
-```
-
-In Python, access the plan output via:
 ```python
 res = db.q("? orders[amount > 100] & users name, amount sort -amount [:10]")
 print(res.explain)
 ```
-Output:
-```text
--> Limit (offset=0, limit=10)
-  -> Top-K Sort (-amount)
-    -> Hash Join (orders.user_id == users.id)
-      -> Scan orders [Morsel Chunk Pruned: amount > 100.0]
-      -> Scan users (all)
-```
-
+`vx_plan.c` renders the physical operator tree showing table scan/index source selection, pushed-down `eager_cols`, zone-map pruning eligibility, join build/probe strategy, `TopK` fusion, and estimated cost/cardinality.

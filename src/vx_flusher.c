@@ -5,13 +5,17 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "vx_platform_win32.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 #include "vx_bg.h"
+#include "vx_alloc.h"
 #include "vx_failpoint.h"
 
 static void vx_flush_batch_free(vx_flush_batch_t *b) {
@@ -25,6 +29,8 @@ static void vx_flush_batch_free(vx_flush_batch_t *b) {
             }
             free(ts->chunks);
             free(ts->delmaps);
+            free(ts->owned_col_types);
+            vx_idx_specs_free(ts->idx_specs, ts->n_idx_specs);
         }
         free(b->tables);
     }
@@ -131,7 +137,7 @@ void vx_flusher_release_hot(vx_flusher_t *f, size_t sub_bytes) {
 /* ============================================================================
  * Single Flush Cycle (Hot Chunks + Dirty Cold .del -> .vx/.del -> MANIFEST -> WAL)
  * ============================================================================ */
-vx_status_t vx_flusher_run_once(vx_flusher_t *f, bool *out_did_work) {
+static vx_status_t vx_flusher_run_once_impl(vx_flusher_t *f, bool force_all, bool *out_did_work) {
     if (out_did_work) *out_did_work = false;
     if (!f || !f->ops) return VX_ERR_INVALID;
 
@@ -139,22 +145,25 @@ vx_status_t vx_flusher_run_once(vx_flusher_t *f, bool *out_did_work) {
     memset(&batch, 0, sizeof(batch));
 
     /* Step 1: Snapshot sealed Hot chunks & dirty cold delmaps (short write_mu inside hook) */
-    vx_status_t st = f->ops->snapshot_flush(f->db_ctx, &batch);
-    if (st != VX_OK) return st;
+    vx_status_t st = f->ops->snapshot_flush(f->db_ctx, force_all, &batch);
+    if (st != VX_OK) {
+        vx_flush_batch_free(&batch);
+        return st;
+    }
 
     if (batch.n_tables == 0 && batch.n_dirty_dels == 0) {
         vx_flush_batch_free(&batch);
         return VX_OK;
     }
 
-    vx_man_seg_t *new_meta = NULL;
-    vx_seg_t    **new_segs = NULL;
-    uint32_t      n_new    = 0;
+    vx_man_seg_t    *new_meta    = NULL;
+    vx_seg_bundle_t *new_bundles = NULL;
+    uint32_t         n_new       = 0;
 
     if (batch.n_tables > 0) {
-        new_meta = (vx_man_seg_t *)calloc(batch.n_tables, sizeof(*new_meta));
-        new_segs = (vx_seg_t **)calloc(batch.n_tables, sizeof(*new_segs));
-        if (!new_meta || !new_segs) { st = VX_ERR_OOM; goto cleanup; }
+        new_meta    = (vx_man_seg_t *)calloc(batch.n_tables, sizeof(*new_meta));
+        new_bundles = (vx_seg_bundle_t *)calloc(batch.n_tables, sizeof(*new_bundles));
+        if (!new_meta || !new_bundles) { st = VX_ERR_OOM; goto cleanup; }
     }
 
     /* Step 2: Stream sealed Hot chunks into immutable L0 .vx files (no locks held) */
@@ -188,12 +197,20 @@ vx_status_t vx_flusher_run_once(vx_flusher_t *f, bool *out_did_work) {
 
         if (winfo.nrows == 0) {
             /* All rows in sealed hot chunks were already deleted; drop empty file */
-            (void)unlink(seg_path);
+            (void)vx_unlink(seg_path);
             continue;
         }
 
-        st = vx_seg_open(seg_path, &new_segs[n_new]);
-        if (st != VX_OK) { (void)unlink(seg_path); goto cleanup; }
+        vx_seg_t *seg = NULL;
+        st = vx_seg_open(seg_path, &seg);
+        if (st != VX_OK) { (void)vx_unlink(seg_path); goto cleanup; }
+
+        st = vx_build_seg_bundle_idxs(f->dir_path, seg, ts->idx_specs, ts->n_idx_specs,
+                                      &new_bundles[n_new]);
+        if (st != VX_OK) {
+            vx_seg_bundle_release(&new_bundles[n_new], true);
+            goto cleanup;
+        }
 
         new_meta[n_new] = (vx_man_seg_t){
             .segment_id = seg_id,
@@ -234,7 +251,7 @@ vx_status_t vx_flusher_run_once(vx_flusher_t *f, bool *out_did_work) {
 
     /* Step 6: Atomic EBR catalog swap (replaces flushed Hot chunks with Cold vx_seg_t) */
     size_t freed_bytes = 0;
-    st = f->ops->swap_flush_catalog(f->db_ctx, &batch, new_segs, n_new, &freed_bytes);
+    st = f->ops->swap_flush_catalog(f->db_ctx, &batch, new_bundles, n_new, &freed_bytes);
     if (st != VX_OK) goto cleanup;
 
     /* Step 7: Release Hot RAM accounting & wake any backpressured writers */
@@ -249,16 +266,28 @@ vx_status_t vx_flusher_run_once(vx_flusher_t *f, bool *out_did_work) {
     if (out_did_work) *out_did_work = true;
 
 cleanup:
-    if (new_segs) {
+    if (new_bundles) {
         for (uint32_t i = 0; i < n_new; ++i) {
-            if (st != VX_OK && new_segs[i]) vx_seg_mark_unlink(new_segs[i]);
-            if (new_segs[i]) vx_owner_release(&new_segs[i]->hdr);
+            vx_seg_bundle_release(&new_bundles[i], st != VX_OK);
         }
-        free(new_segs);
+        free(new_bundles);
     }
     free(new_meta);
     vx_flush_batch_free(&batch);
     return st;
+}
+
+vx_status_t vx_flusher_run_once_ex(vx_flusher_t *f, bool force_all, bool *out_did_work) {
+    if (out_did_work) *out_did_work = false;
+    if (!f || !f->ops) return VX_ERR_INVALID;
+    if (f->has_run_mu) pthread_mutex_lock(&f->run_mu);
+    vx_status_t st = vx_flusher_run_once_impl(f, force_all, out_did_work);
+    if (f->has_run_mu) pthread_mutex_unlock(&f->run_mu);
+    return st;
+}
+
+vx_status_t vx_flusher_run_once(vx_flusher_t *f, bool *out_did_work) {
+    return vx_flusher_run_once_ex(f, false, out_did_work);
 }
 
 static void *vx_flusher_main(void *arg) {
@@ -301,19 +330,30 @@ vx_status_t vx_flusher_start(vx_flusher_t *f, const char *dir_path, const char *
     atomic_init(&f->hot_bytes, 0);
 
     if (pthread_mutex_init(&f->mu, NULL) != 0) return VX_ERR_OOM;
-    if (pthread_cond_init(&f->wake_cv, NULL) != 0) {
+    if (pthread_mutex_init(&f->run_mu, NULL) != 0) {
         pthread_mutex_destroy(&f->mu);
+        return VX_ERR_OOM;
+    }
+    f->has_run_mu = true;
+    if (pthread_cond_init(&f->wake_cv, NULL) != 0) {
+        pthread_mutex_destroy(&f->run_mu);
+        pthread_mutex_destroy(&f->mu);
+        f->has_run_mu = false;
         return VX_ERR_OOM;
     }
     if (pthread_cond_init(&f->freed_cv, NULL) != 0) {
         pthread_cond_destroy(&f->wake_cv);
+        pthread_mutex_destroy(&f->run_mu);
         pthread_mutex_destroy(&f->mu);
+        f->has_run_mu = false;
         return VX_ERR_OOM;
     }
     if (pthread_create(&f->thread, NULL, vx_flusher_main, f) != 0) {
         pthread_cond_destroy(&f->freed_cv);
         pthread_cond_destroy(&f->wake_cv);
+        pthread_mutex_destroy(&f->run_mu);
         pthread_mutex_destroy(&f->mu);
+        f->has_run_mu = false;
         return VX_ERR_OOM;
     }
     f->started = true;
@@ -331,6 +371,10 @@ void vx_flusher_stop(vx_flusher_t *f) {
     pthread_join(f->thread, NULL);
     pthread_cond_destroy(&f->freed_cv);
     pthread_cond_destroy(&f->wake_cv);
+    if (f->has_run_mu) {
+        pthread_mutex_destroy(&f->run_mu);
+        f->has_run_mu = false;
+    }
     pthread_mutex_destroy(&f->mu);
     f->started = false;
 }

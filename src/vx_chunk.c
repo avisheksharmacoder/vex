@@ -1,403 +1,320 @@
-#include "../include/vx_chunk.h"
+#include "vx_chunk.h"
+#include "vx_alloc.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "../include/vx_simd.h"
+typedef struct vx_hot_chunk_wrap {
+    vx_chunk_t    pub;      /* MUST be at offset 0 for (vx_chunk_t *) / vx_owner_t */
+    uint32_t      cap_rows;
+    vx_strpool_t *pools;    /* array[ncols] when any VX_TYPE_STR column exists */
+} vx_hot_chunk_wrap_t;
 
-#define VX_COL_ALIGN 64U
-
-static size_t vx_type_size(vx_type_t t) {
+static size_t vx_col_elem_size(vx_type_t t) {
     switch (t) {
-        case VX_TYPE_I64:  return sizeof(int64_t);
-        case VX_TYPE_U64:  return sizeof(uint64_t);
-        case VX_TYPE_F64:  return sizeof(double);
-        case VX_TYPE_BOOL: return sizeof(uint8_t);
-        case VX_TYPE_STR:  return sizeof(vx_str_t);
-        default:           return 0;
+    case VX_TYPE_BOOL: return sizeof(uint8_t);
+    case VX_TYPE_I64:  return sizeof(int64_t);
+    case VX_TYPE_U64:  return sizeof(uint64_t);
+    case VX_TYPE_F64:  return sizeof(double);
+    case VX_TYPE_STR:  return sizeof(vx_strview_t);
     }
+    return 8u;
 }
 
-static void *alloc_aligned_zero(size_t bytes) {
-    if (bytes < VX_COL_ALIGN) {
-        bytes = VX_COL_ALIGN;
-    }
-    void *p = NULL;
-    if (posix_memalign(&p, VX_COL_ALIGN, bytes) != 0 || !p) {
-        return NULL;
-    }
-    memset(p, 0, bytes);
-    return p;
+static size_t vx_align64(size_t n) {
+    return (n + 63u) & ~(size_t)63u;
 }
 
-vx_chunk_t *vx_chunk_create(uint64_t chunk_id, uint32_t ncols,
-                            const vx_type_t *types, uint32_t cap,
-                            size_t str_arena_bytes) {
-    if (ncols == 0 || !types || cap == 0) {
-        return NULL;
-    }
-    for (uint32_t c = 0; c < ncols; c++) {
-        if (vx_type_size(types[c]) == 0) {
-            return NULL;
+static void vx_hot_chunk_destroy(vx_owner_t *owner) {
+    vx_hot_chunk_wrap_t *w = (vx_hot_chunk_wrap_t *)owner;
+    if (!w) return;
+
+    if (w->pub.cols) {
+        for (uint32_t c = 0; c < w->pub.ncols; ++c) {
+            vx_free((void *)(uintptr_t)w->pub.cols[c].data);
+            vx_free((void *)(uintptr_t)w->pub.cols[c].validity);
+            if (w->pools && w->pub.cols[c].type == VX_TYPE_STR) {
+                vx_strpool_destroy(&w->pools[c]);
+            }
         }
+        vx_free(w->pub.cols);
     }
-
-    vx_chunk_t *ch = (vx_chunk_t *)calloc(1, sizeof(vx_chunk_t));
-    if (!ch) {
-        return NULL;
-    }
-    ch->chunk_id = chunk_id;
-    ch->ncols = ncols;
-    ch->nrows = 0;
-    ch->cap = cap;
-
-    size_t arena_cap = str_arena_bytes ? str_arena_bytes : 64U;
-    if (!vx_arena_init(&ch->str_arena, arena_cap)) {
-        free(ch);
-        return NULL;
-    }
-
-    ch->cols = (vx_col_t *)calloc(ncols, sizeof(vx_col_t));
-    if (!ch->cols) {
-        vx_arena_destroy(&ch->str_arena);
-        free(ch);
-        return NULL;
-    }
-
-    size_t null_words = ((size_t)cap + 63U) / 64U;
-    size_t null_bytes = null_words * sizeof(uint64_t);
-
-    for (uint32_t c = 0; c < ncols; c++) {
-        size_t esz = vx_type_size(types[c]);
-        if ((size_t)cap > SIZE_MAX / esz) {
-            vx_chunk_destroy(ch);
-            return NULL;
-        }
-        ch->cols[c].type = types[c];
-        ch->cols[c].data = alloc_aligned_zero((size_t)cap * esz);
-        ch->cols[c].null_bits = (uint64_t *)alloc_aligned_zero(null_bytes);
-        if (!ch->cols[c].data || !ch->cols[c].null_bits) {
-            vx_chunk_destroy(ch);
-            return NULL;
-        }
-    }
-
-    return ch;
+    vx_free(w->pools);
+    if (w->pub.backing) vx_owner_release(w->pub.backing);
+    vx_free(w);
 }
 
-void vx_chunk_destroy(vx_chunk_t *ch) {
-    if (!ch) {
+static uint32_t vx_str_prefix_u32(const uint8_t *p, int32_t len, uint8_t out4[4]) {
+    memset(out4, 0, 4u);
+    if (p && len > 0) {
+        size_t n = (len < 4) ? (size_t)len : 4u;
+        memcpy(out4, p, n);
+    }
+    return 0u;
+}
+
+static void vx_zone_update_val(vx_col_chunk_t *cc, const vx_val_t *v) {
+    if (v->is_null) {
+        cc->zone.null_count++;
         return;
     }
-    if (ch->cols) {
-        for (uint32_t c = 0; c < ch->ncols; c++) {
-            free(ch->cols[c].data);
-            free(ch->cols[c].null_bits);
-        }
-        free(ch->cols);
+
+    if (cc->type == VX_TYPE_F64 && isnan(v->v.f64)) {
+        return;
     }
-    vx_arena_destroy(&ch->str_arena);
-    free(ch);
+
+    if (!cc->zone.has_bounds) {
+        cc->zone.has_bounds = 1u;
+        switch (cc->type) {
+        case VX_TYPE_I64:
+            cc->zone.min_val.i64 = v->v.i64;
+            cc->zone.max_val.i64 = v->v.i64;
+            break;
+        case VX_TYPE_U64:
+            cc->zone.min_val.u64 = v->v.u64;
+            cc->zone.max_val.u64 = v->v.u64;
+            break;
+        case VX_TYPE_F64:
+            cc->zone.min_val.f64 = (v->v.f64 == 0.0) ? 0.0 : v->v.f64;
+            cc->zone.max_val.f64 = cc->zone.min_val.f64;
+            break;
+        case VX_TYPE_BOOL:
+            cc->zone.min_val.u64 = v->v.b ? 1ULL : 0ULL;
+            cc->zone.max_val.u64 = cc->zone.min_val.u64;
+            break;
+        case VX_TYPE_STR: {
+            uint8_t p4[4];
+            vx_str_prefix_u32((const uint8_t *)v->v.str.ptr, v->v.str.len, p4);
+            memcpy(cc->zone.min_val.str4, p4, 4u);
+            memcpy(cc->zone.max_val.str4, p4, 4u);
+            break;
+        }
+        }
+        return;
+    }
+
+    switch (cc->type) {
+    case VX_TYPE_I64:
+        if (v->v.i64 < cc->zone.min_val.i64) cc->zone.min_val.i64 = v->v.i64;
+        if (v->v.i64 > cc->zone.max_val.i64) cc->zone.max_val.i64 = v->v.i64;
+        break;
+    case VX_TYPE_U64:
+        if (v->v.u64 < cc->zone.min_val.u64) cc->zone.min_val.u64 = v->v.u64;
+        if (v->v.u64 > cc->zone.max_val.u64) cc->zone.max_val.u64 = v->v.u64;
+        break;
+    case VX_TYPE_F64: {
+        double fv = (v->v.f64 == 0.0) ? 0.0 : v->v.f64;
+        if (fv < cc->zone.min_val.f64) cc->zone.min_val.f64 = fv;
+        if (fv > cc->zone.max_val.f64) cc->zone.max_val.f64 = fv;
+        break;
+    }
+    case VX_TYPE_BOOL: {
+        uint64_t bv = v->v.b ? 1ULL : 0ULL;
+        if (bv < cc->zone.min_val.u64) cc->zone.min_val.u64 = bv;
+        if (bv > cc->zone.max_val.u64) cc->zone.max_val.u64 = bv;
+        break;
+    }
+    case VX_TYPE_STR: {
+        uint8_t p4[4];
+        vx_str_prefix_u32((const uint8_t *)v->v.str.ptr, v->v.str.len, p4);
+        if (memcmp(p4, cc->zone.min_val.str4, 4u) < 0) memcpy(cc->zone.min_val.str4, p4, 4u);
+        if (memcmp(p4, cc->zone.max_val.str4, 4u) > 0) memcpy(cc->zone.max_val.str4, p4, 4u);
+        break;
+    }
+    }
 }
 
-bool vx_chunk_push_row(vx_chunk_t *ch, const vx_val_t *vals) {
-    if (!ch || !vals || ch->nrows >= ch->cap) {
-        return false;
-    }
-
-    for (uint32_t c = 0; c < ch->ncols; c++) {
-        if (vals[c].type != ch->cols[c].type) {
-            return false;
-        }
-    }
-
-    uint32_t r = ch->nrows;
-    size_t saved_arena_off = ch->str_arena.offset;
-
-    /* Pre-materialize string columns so arena OOM leaves chunk untouched */
-    for (uint32_t c = 0; c < ch->ncols; c++) {
-        if (ch->cols[c].type == VX_TYPE_STR && !vals[c].is_null) {
-            vx_str_t *dst = &((vx_str_t *)ch->cols[c].data)[r];
-            if (!vx_str_make(&ch->str_arena, vals[c].v.str.ptr, vals[c].v.str.len, dst)) {
-                ch->str_arena.offset = saved_arena_off;
-                return false;
+size_t vx_chunk_hot_bytes_estimate(const vx_chunk_t *ch) {
+    if (!ch) return 0u;
+    size_t bytes = sizeof(vx_hot_chunk_wrap_t) + (size_t)ch->ncols * sizeof(vx_col_chunk_t);
+    size_t vwords = ((size_t)ch->nrows + 63u) >> 6;
+    for (uint32_t c = 0; c < ch->ncols; ++c) {
+        const vx_col_chunk_t *cc = &ch->cols[c];
+        bytes += (size_t)ch->nrows * vx_col_elem_size(cc->type);
+        if (cc->has_nulls) bytes += vwords * sizeof(uint64_t);
+        if (cc->type == VX_TYPE_STR && cc->strpool) {
+            for (uint32_t b = 0; b < cc->strpool->nbufs; ++b) {
+                if (cc->strpool->lens[b] > 0) bytes += (size_t)cc->strpool->lens[b];
             }
         }
     }
+    return bytes;
+}
 
-    for (uint32_t c = 0; c < ch->ncols; c++) {
-        vx_col_t *col = &ch->cols[c];
-        if (vals[c].is_null) {
-            col->null_bits[r >> 6] |= (1ULL << (r & 63U));
-            col->zone.null_count++;
-            continue;
+vx_status_t vx_chunk_cow_append_rows(const vx_chunk_t *src, uint64_t chunk_id,
+                                     uint64_t row_id_base, uint32_t ncols,
+                                     const vx_type_t *col_types,
+                                     const vx_val_t *rows_vals, uint32_t n_new_rows,
+                                     vx_chunk_t **out_chunk, size_t *out_hot_bytes) {
+    if (!col_types || !rows_vals || n_new_rows == 0u || !out_chunk) return VX_ERR_INVALID;
+    if (ncols == 0u) return VX_ERR_INVALID;
+    *out_chunk = NULL;
+    if (out_hot_bytes) *out_hot_bytes = 0u;
+
+    uint32_t src_rows = src ? src->nrows : 0u;
+    if (src && src->ncols != ncols) return VX_ERR_INVALID;
+    if ((uint64_t)src_rows + (uint64_t)n_new_rows > (uint64_t)VX_BATCH_CAP) {
+        return VX_ERR_INVALID;
+    }
+    uint32_t dst_rows = src_rows + n_new_rows;
+
+    vx_hot_chunk_wrap_t *w = (vx_hot_chunk_wrap_t *)calloc(1u, sizeof(*w));
+    if (!w) return VX_ERR_OOM;
+    vx_owner_init(&w->pub.hdr, VX_OWN_CHUNK, vx_hot_chunk_destroy);
+    w->pub.chunk_id    = chunk_id;
+    w->pub.row_id_base = row_id_base;
+    w->pub.nrows       = dst_rows;
+    w->pub.ncols       = ncols;
+    w->pub.tier        = VX_TIER_HOT_RAM;
+    w->cap_rows        = dst_rows;
+
+    w->pub.cols = (vx_col_chunk_t *)calloc(ncols, sizeof(vx_col_chunk_t));
+    if (!w->pub.cols) {
+        vx_owner_release(&w->pub.hdr);
+        return VX_ERR_OOM;
+    }
+
+    bool has_str = false;
+    for (uint32_t c = 0; c < ncols; ++c) {
+        if (col_types[c] == VX_TYPE_STR) {
+            has_str = true;
+            break;
         }
+    }
+    if (has_str) {
+        w->pools = (vx_strpool_t *)calloc(ncols, sizeof(vx_strpool_t));
+        if (!w->pools) {
+            vx_owner_release(&w->pub.hdr);
+            return VX_ERR_OOM;
+        }
+    }
 
-        col->null_bits[r >> 6] &= ~(1ULL << (r & 63U));
-        switch (col->type) {
-            case VX_TYPE_I64: {
-                int64_t v = vals[c].v.i64;
-                ((int64_t *)col->data)[r] = v;
-                if (!col->zone.has_bounds) {
-                    col->zone.has_bounds = true;
-                    col->zone.b.i64.min = v;
-                    col->zone.b.i64.max = v;
-                } else {
-                    if (v < col->zone.b.i64.min) col->zone.b.i64.min = v;
-                    if (v > col->zone.b.i64.max) col->zone.b.i64.max = v;
+    size_t dst_vwords = ((size_t)dst_rows + 63u) >> 6;
+    size_t src_vwords = ((size_t)src_rows + 63u) >> 6;
+    if (dst_vwords == 0u) dst_vwords = 1u;
+
+    for (uint32_t c = 0; c < ncols; ++c) {
+        vx_col_chunk_t *dc = &w->pub.cols[c];
+        dc->type           = col_types[c];
+        dc->encoding       = VX_ENC_PLAIN;
+
+        size_t esz    = vx_col_elem_size(dc->type);
+        size_t dbytes = vx_align64((size_t)dst_rows * esz);
+        if (dbytes < 64u) dbytes = 64u;
+        void *dptr = vx_aligned_alloc64(dbytes);
+        if (!dptr) {
+            vx_owner_release(&w->pub.hdr);
+            return VX_ERR_OOM;
+        }
+        memset(dptr, 0, dbytes);
+        dc->data = dptr;
+
+        bool need_nulls = (src && src->cols[c].has_nulls);
+        if (!need_nulls) {
+            for (uint32_t r = 0; r < n_new_rows; ++r) {
+                if (rows_vals[(size_t)r * ncols + c].is_null) {
+                    need_nulls = true;
+                    break;
                 }
-                break;
             }
-            case VX_TYPE_U64: {
-                uint64_t v = vals[c].v.u64;
-                ((uint64_t *)col->data)[r] = v;
-                if (!col->zone.has_bounds) {
-                    col->zone.has_bounds = true;
-                    col->zone.b.u64.min = v;
-                    col->zone.b.u64.max = v;
-                } else {
-                    if (v < col->zone.b.u64.min) col->zone.b.u64.min = v;
-                    if (v > col->zone.b.u64.max) col->zone.b.u64.max = v;
+        }
+
+        uint64_t *vptr = NULL;
+        if (need_nulls) {
+            size_t vbytes = vx_align64(dst_vwords * sizeof(uint64_t));
+            if (vbytes < 64u) vbytes = 64u;
+            vptr = (uint64_t *)vx_aligned_alloc64(vbytes);
+            if (!vptr) {
+                vx_owner_release(&w->pub.hdr);
+                return VX_ERR_OOM;
+            }
+            memset(vptr, 0, vbytes);
+            if (src && src->cols[c].has_nulls && src->cols[c].validity) {
+                memcpy(vptr, src->cols[c].validity, src_vwords * sizeof(uint64_t));
+            } else if (src_rows > 0u) {
+                for (uint32_t r = 0; r < src_rows; ++r) {
+                    vptr[r >> 6] |= (1ULL << (r & 63u));
                 }
-                break;
             }
-            case VX_TYPE_F64: {
-                double v = vals[c].v.f64;
-                ((double *)col->data)[r] = v;
-                if (!isnan(v)) {
-                    if (!col->zone.has_bounds) {
-                        col->zone.has_bounds = true;
-                        col->zone.b.f64.min = v;
-                        col->zone.b.f64.max = v;
-                    } else {
-                        if (v < col->zone.b.f64.min) col->zone.b.f64.min = v;
-                        if (v > col->zone.b.f64.max) col->zone.b.f64.max = v;
+            dc->has_nulls = 1u;
+            dc->validity  = vptr;
+        }
+
+        if (dc->type == VX_TYPE_STR) {
+            if (vx_strpool_init(&w->pools[c], 4u) != VX_OK) {
+                vx_owner_release(&w->pub.hdr);
+                return VX_ERR_OOM;
+            }
+            dc->strpool = &w->pools[c];
+        }
+
+        if (src && src_rows > 0u) {
+            const vx_col_chunk_t *sc = &src->cols[c];
+            dc->zone = sc->zone;
+            if (dc->type != VX_TYPE_STR) {
+                memcpy(dptr, sc->data, (size_t)src_rows * esz);
+            } else {
+                const vx_strview_t *ssv = (const vx_strview_t *)sc->data;
+                vx_strview_t       *dsv = (vx_strview_t *)dptr;
+                for (uint32_t r = 0; r < src_rows; ++r) {
+                    if (sc->has_nulls && sc->validity &&
+                        ((sc->validity[r >> 6] >> (r & 63u)) & 1ULL) == 0ULL) {
+                        continue;
+                    }
+                    const uint8_t *sp = vx_strview_ptr(&ssv[r], sc->strpool);
+                    if (vx_strpool_append(dc->strpool, sp, ssv[r].inl.len, &dsv[r]) != VX_OK) {
+                        vx_owner_release(&w->pub.hdr);
+                        return VX_ERR_OOM;
                     }
                 }
-                break;
             }
+        }
+
+        /* Append new rows */
+        for (uint32_t nr = 0; nr < n_new_rows; ++nr) {
+            uint32_t        dr  = src_rows + nr;
+            const vx_val_t *val = &rows_vals[(size_t)nr * ncols + c];
+
+            vx_zone_update_val(dc, val);
+            if (val->is_null) continue;
+            if (vptr) vptr[dr >> 6] |= (1ULL << (dr & 63u));
+
+            switch (dc->type) {
+            case VX_TYPE_I64:
+                ((int64_t *)dptr)[dr] = val->v.i64;
+                break;
+            case VX_TYPE_U64:
+                ((uint64_t *)dptr)[dr] = val->v.u64;
+                break;
+            case VX_TYPE_F64:
+                ((double *)dptr)[dr] = val->v.f64;
+                break;
             case VX_TYPE_BOOL:
-                ((uint8_t *)col->data)[r] = vals[c].v.b ? 1U : 0U;
+                ((uint8_t *)dptr)[dr] = val->v.b ? 1u : 0u;
                 break;
-            case VX_TYPE_STR:
+            case VX_TYPE_STR: {
+                vx_strview_t *dsv = (vx_strview_t *)dptr;
+                if (vx_strpool_append(dc->strpool, (const uint8_t *)val->v.str.ptr,
+                                      val->v.str.len, &dsv[dr]) != VX_OK) {
+                    vx_owner_release(&w->pub.hdr);
+                    return VX_ERR_OOM;
+                }
                 break;
-        }
-    }
-
-    ch->nrows++;
-    return true;
-}
-
-bool vx_zone_may_match_i64(const vx_zone_t *z, vx_cmp_op_t op, int64_t val) {
-    if (!z || !z->has_bounds) {
-        return false;
-    }
-    int64_t lo = z->b.i64.min;
-    int64_t hi = z->b.i64.max;
-    switch (op) {
-        case VX_CMP_EQ: return val >= lo && val <= hi;
-        case VX_CMP_NE: return !(lo == val && hi == val);
-        case VX_CMP_LT: return lo < val;
-        case VX_CMP_LE: return lo <= val;
-        case VX_CMP_GT: return hi > val;
-        case VX_CMP_GE: return hi >= val;
-        default:        return false;
-    }
-}
-
-bool vx_zone_may_match_u64(const vx_zone_t *z, vx_cmp_op_t op, uint64_t val) {
-    if (!z || !z->has_bounds) {
-        return false;
-    }
-    uint64_t lo = z->b.u64.min;
-    uint64_t hi = z->b.u64.max;
-    switch (op) {
-        case VX_CMP_EQ: return val >= lo && val <= hi;
-        case VX_CMP_NE: return !(lo == val && hi == val);
-        case VX_CMP_LT: return lo < val;
-        case VX_CMP_LE: return lo <= val;
-        case VX_CMP_GT: return hi > val;
-        case VX_CMP_GE: return hi >= val;
-        default:        return false;
-    }
-}
-
-bool vx_zone_may_match_f64(const vx_zone_t *z, vx_cmp_op_t op, double val) {
-    if (!z || !z->has_bounds) {
-        return false;
-    }
-    if (isnan(val)) {
-        return op == VX_CMP_NE;
-    }
-    double lo = z->b.f64.min;
-    double hi = z->b.f64.max;
-    switch (op) {
-        case VX_CMP_EQ: return val >= lo && val <= hi;
-        case VX_CMP_NE: return !(lo == val && hi == val);
-        case VX_CMP_LT: return lo < val;
-        case VX_CMP_LE: return lo <= val;
-        case VX_CMP_GT: return hi > val;
-        case VX_CMP_GE: return hi >= val;
-        default:        return false;
-    }
-}
-
-#define VX_DEFINE_SCALAR_LOOP(NAME, T, EXPR)                                    \
-    static uint32_t NAME(const T *restrict col, const uint64_t *restrict nb,    \
-                         uint32_t n, T val, uint32_t *restrict sel_out) {       \
-        uint32_t out_n = 0;                                                     \
-        if (!nb) {                                                              \
-            for (uint32_t i = 0; i < n; i++) {                                  \
-                T x = col[i];                                                   \
-                sel_out[out_n] = i;                                             \
-                out_n += (uint32_t)(EXPR);                                      \
-            }                                                                   \
-            return out_n;                                                       \
-        }                                                                       \
-        uint32_t base = 0;                                                      \
-        while (base < n) {                                                      \
-            uint64_t mask = nb[base >> 6];                                      \
-            uint32_t end = base + 64U;                                          \
-            if (end > n) end = n;                                               \
-            if (mask == 0) {                                                    \
-                for (uint32_t i = base; i < end; i++) {                         \
-                    T x = col[i];                                               \
-                    sel_out[out_n] = i;                                         \
-                    out_n += (uint32_t)(EXPR);                                  \
-                }                                                               \
-            } else if (mask != ~0ULL) {                                         \
-                for (uint32_t i = base; i < end; i++) {                         \
-                    T x = col[i];                                               \
-                    uint32_t not_null = (uint32_t)(((mask >> (i & 63U)) & 1U) == 0U); \
-                    sel_out[out_n] = i;                                         \
-                    out_n += (uint32_t)((EXPR) && not_null);                    \
-                }                                                               \
-            }                                                                   \
-            base = end;                                                         \
-        }                                                                       \
-        return out_n;                                                           \
-    }
-
-VX_DEFINE_SCALAR_LOOP(filter_i64_eq, int64_t, x == val)
-VX_DEFINE_SCALAR_LOOP(filter_i64_ne, int64_t, x != val)
-VX_DEFINE_SCALAR_LOOP(filter_i64_lt, int64_t, x <  val)
-VX_DEFINE_SCALAR_LOOP(filter_i64_le, int64_t, x <= val)
-VX_DEFINE_SCALAR_LOOP(filter_i64_gt, int64_t, x >  val)
-VX_DEFINE_SCALAR_LOOP(filter_i64_ge, int64_t, x >= val)
-
-VX_DEFINE_SCALAR_LOOP(filter_u64_eq, uint64_t, x == val)
-VX_DEFINE_SCALAR_LOOP(filter_u64_ne, uint64_t, x != val)
-VX_DEFINE_SCALAR_LOOP(filter_u64_lt, uint64_t, x <  val)
-VX_DEFINE_SCALAR_LOOP(filter_u64_le, uint64_t, x <= val)
-VX_DEFINE_SCALAR_LOOP(filter_u64_gt, uint64_t, x >  val)
-VX_DEFINE_SCALAR_LOOP(filter_u64_ge, uint64_t, x >= val)
-
-VX_DEFINE_SCALAR_LOOP(filter_f64_eq_s, double, x == val)
-VX_DEFINE_SCALAR_LOOP(filter_f64_ne_s, double, x != val)
-VX_DEFINE_SCALAR_LOOP(filter_f64_lt_s, double, x <  val)
-VX_DEFINE_SCALAR_LOOP(filter_f64_le_s, double, x <= val)
-VX_DEFINE_SCALAR_LOOP(filter_f64_gt_s, double, x >  val)
-VX_DEFINE_SCALAR_LOOP(filter_f64_ge_s, double, x >= val)
-
-uint32_t vx_filter_i64(const int64_t *col, const uint64_t *null_bits, uint32_t n,
-                       vx_cmp_op_t op, int64_t val, uint32_t *sel_out) {
-    if (!col || !sel_out || n == 0) {
-        return 0;
-    }
-    switch (op) {
-        case VX_CMP_EQ: return filter_i64_eq(col, null_bits, n, val, sel_out);
-        case VX_CMP_NE: return filter_i64_ne(col, null_bits, n, val, sel_out);
-        case VX_CMP_LT: return filter_i64_lt(col, null_bits, n, val, sel_out);
-        case VX_CMP_LE: return filter_i64_le(col, null_bits, n, val, sel_out);
-        case VX_CMP_GT: return filter_i64_gt(col, null_bits, n, val, sel_out);
-        case VX_CMP_GE: return filter_i64_ge(col, null_bits, n, val, sel_out);
-        default:        return 0;
-    }
-}
-
-uint32_t vx_filter_u64(const uint64_t *col, const uint64_t *null_bits, uint32_t n,
-                       vx_cmp_op_t op, uint64_t val, uint32_t *sel_out) {
-    if (!col || !sel_out || n == 0) {
-        return 0;
-    }
-    switch (op) {
-        case VX_CMP_EQ: return filter_u64_eq(col, null_bits, n, val, sel_out);
-        case VX_CMP_NE: return filter_u64_ne(col, null_bits, n, val, sel_out);
-        case VX_CMP_LT: return filter_u64_lt(col, null_bits, n, val, sel_out);
-        case VX_CMP_LE: return filter_u64_le(col, null_bits, n, val, sel_out);
-        case VX_CMP_GT: return filter_u64_gt(col, null_bits, n, val, sel_out);
-        case VX_CMP_GE: return filter_u64_ge(col, null_bits, n, val, sel_out);
-        default:        return 0;
-    }
-}
-
-uint32_t vx_filter_f64(const double *col, const uint64_t *null_bits, uint32_t n,
-                       vx_cmp_op_t op, double val, uint32_t *sel_out) {
-    if (!col || !sel_out || n == 0) {
-        return 0;
-    }
-    if (!null_bits && vx_simd_active() == VX_SIMD_AVX2) {
-        return vx_filter_f64_avx2_dispatch(col, n, op, val, sel_out);
-    }
-    switch (op) {
-        case VX_CMP_EQ: return filter_f64_eq_s(col, null_bits, n, val, sel_out);
-        case VX_CMP_NE: return filter_f64_ne_s(col, null_bits, n, val, sel_out);
-        case VX_CMP_LT: return filter_f64_lt_s(col, null_bits, n, val, sel_out);
-        case VX_CMP_LE: return filter_f64_le_s(col, null_bits, n, val, sel_out);
-        case VX_CMP_GT: return filter_f64_gt_s(col, null_bits, n, val, sel_out);
-        case VX_CMP_GE: return filter_f64_ge_s(col, null_bits, n, val, sel_out);
-        default:        return 0;
-    }
-}
-
-uint32_t vx_filter_str_eq(const vx_str_t *col, const uint64_t *null_bits, uint32_t n,
-                          const vx_str_t *needle, uint32_t *sel_out) {
-    if (!col || !needle || !sel_out || n == 0) {
-        return 0;
-    }
-
-    uint64_t key_head = 0;
-    memcpy(&key_head, needle, sizeof(uint64_t));
-    uint32_t out_n = 0;
-
-    for (uint32_t i = 0; i < n; i++) {
-        if (null_bits && ((null_bits[i >> 6] >> (i & 63U)) & 1ULL) != 0ULL) {
-            continue;
-        }
-        uint64_t cur_head = 0;
-        memcpy(&cur_head, &col[i], sizeof(uint64_t));
-        if (cur_head != key_head) {
-            continue;
-        }
-        if (needle->len <= 4U) {
-            sel_out[out_n++] = i;
-        } else if (needle->len <= VX_STR_INLINE_MAX) {
-            if (memcmp(col[i].u.tail, needle->u.tail, needle->len - 4U) == 0) {
-                sel_out[out_n++] = i;
             }
-        } else {
-            if (memcmp(col[i].u.ptr + 4, needle->u.ptr + 4, needle->len - 4U) == 0) {
-                sel_out[out_n++] = i;
             }
         }
     }
-    return out_n;
+
+    if (out_hot_bytes) *out_hot_bytes = vx_chunk_hot_bytes_estimate(&w->pub);
+    *out_chunk = &w->pub;
+    return VX_OK;
 }
 
-uint32_t vx_chunk_filter_f64(const vx_chunk_t *ch, uint32_t col_idx,
-                             vx_cmp_op_t op, double val, uint32_t *sel_out) {
-    if (!ch || !sel_out || col_idx >= ch->ncols || ch->nrows == 0) {
-        return 0;
-    }
-    const vx_col_t *col = &ch->cols[col_idx];
-    if (col->type != VX_TYPE_F64) {
-        return 0;
-    }
-    if (!vx_zone_may_match_f64(&col->zone, op, val)) {
-        return 0;
-    }
-    const uint64_t *nb = col->zone.null_count == 0 ? NULL : col->null_bits;
-    return vx_filter_f64((const double *)col->data, nb, ch->nrows, op, val, sel_out);
+vx_status_t vx_chunk_cow_append_row(const vx_chunk_t *src, uint64_t chunk_id,
+                                    uint64_t row_id_base, uint32_t ncols,
+                                    const vx_type_t *col_types, const vx_val_t *vals,
+                                    vx_chunk_t **out_chunk, size_t *out_hot_bytes) {
+    return vx_chunk_cow_append_rows(src, chunk_id, row_id_base, ncols, col_types,
+                                    vals, 1u, out_chunk, out_hot_bytes);
 }
-

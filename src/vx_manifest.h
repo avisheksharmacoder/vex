@@ -86,17 +86,20 @@ typedef vx_status_t (*vx_wal_next_fn)(void *wal_ctx, int wal_fd, uint64_t *io_of
 /* Applies a single WAL frame with lsn > manifest.checkpoint_lsn into Hot RAM / cold overlays. */
 typedef vx_status_t (*vx_wal_apply_fn)(void *apply_ctx, const vx_wal_frame_t *frame);
 
+struct vx_wal_mgr;
+
 typedef struct vx_recovery_state {
-    int               wal_fd;       /* exclusively flocked app.wal fd (kept open by db) */
-    uint64_t          wal_valid_len;
-    uint64_t          max_lsn;      /* max(checkpoint_lsn, last replayed WAL LSN) */
-    uint32_t          orphans_swept;
-    uint64_t          wal_skipped;
-    uint64_t          wal_replayed;
-    bool              wal_healed_tail;
-    vx_manifest_t     manifest;
-    vx_mounted_seg_t *mounted;      /* [nmounted], 1:1 with manifest.segments */
-    uint32_t          nmounted;
+    struct vx_wal_mgr *wal;       /* numbered WAL manager holding <dir>/LOCK */
+    uint64_t           max_lsn;   /* max(checkpoint_lsn, last replayed WAL LSN) */
+    uint32_t           orphans_swept;
+    uint64_t           wal_skipped;
+    uint64_t           wal_replayed;
+    uint32_t           wal_segments_scanned;
+    uint32_t           wal_segments_pruned;
+    bool               wal_healed_tail;
+    vx_manifest_t      manifest;
+    vx_mounted_seg_t  *mounted;   /* [nmounted], 1:1 with manifest.segments */
+    uint32_t           nmounted;
 } vx_recovery_state_t;
 
 /* --- Path & Durability Helpers --- */
@@ -124,7 +127,7 @@ vx_status_t vx_manifest_sweep_orphans(const char *dir_path, const vx_manifest_t 
                                       uint32_t *out_removed);
 
 /* --- Full vex.open() Crash-Recovery Entry Point --- */
-vx_status_t vx_recover_open(const char *dir_path, vx_wal_next_fn wal_next, void *wal_ctx,
+vx_status_t vx_recover_open(const char *dir_path,
                             vx_wal_apply_fn wal_apply, void *apply_ctx,
                             vx_recovery_state_t *out_state);
 void        vx_recovery_state_destroy(vx_recovery_state_t *st);

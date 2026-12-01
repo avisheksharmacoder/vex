@@ -1,5 +1,8 @@
 #pragma once
+#include "vx_platform_win32.h"
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include "vx_manifest.h"
@@ -85,12 +88,13 @@ typedef struct vx_tx_db_ops {
                                 uint64_t new_lsn, uint64_t write_mask);
 } vx_tx_db_ops_t;
 
+struct vx_wal_mgr;
+
 typedef struct vx_tx {
     void                 *db_ctx;
     const vx_tx_db_ops_t *ops;
     pthread_mutex_t      *write_mu;
-    int                   wal_fd;
-    bool                  wal_sync;
+    struct vx_wal_mgr    *wal;          /* numbered WAL manager (replaces raw wal_fd) */
 
     pthread_mutex_t       tx_mu;        /* guards wrapper access under 3.13t free-threading */
     vx_tx_state_t         state;
@@ -113,7 +117,7 @@ typedef struct vx_tx {
 
 /* --- Transaction Lifecycle API --- */
 vx_status_t vx_tx_begin(void *db_ctx, const vx_tx_db_ops_t *ops, pthread_mutex_t *write_mu,
-                        int wal_fd, bool wal_sync, uint64_t tx_id, vx_tx_t **out_tx);
+                        struct vx_wal_mgr *wal, uint64_t tx_id, vx_tx_t **out_tx);
 
 /* Retains tx->staged_cat for read queries inside the transaction (records table read mask). */
 vx_owner_t *vx_tx_get_read_catalog(vx_tx_t *tx, uint64_t read_table_bit);

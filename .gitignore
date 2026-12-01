@@ -31,12 +31,21 @@ wheel-src/
 .mypy_cache/
 .ruff_cache/
 .coverage
+.coverage.*
 htmlcov/
+
+# C / Windows MSVC debug & linker leftovers
+*.exp
+*.ilk
+*.pdb
 
 # Database runtime files & snapshots
 *.wal
 *.wal.tmp
 *.wal.lock
+wal_*.log
+wal_*.log.tmp
+LOCK
 *.snap
 *.snap.tmp
 *.snap.tmp.*
@@ -50,6 +59,8 @@ htmlcov/
 *.idx.tmp
 MANIFEST
 MANIFEST.tmp
+*.v1.bak
+*.v1.bak.*
 
 # Fuzzing artifacts & crash dumps
 fuzz_parser
@@ -73,10 +84,13 @@ vgcore.*
 *~
 .DS_Store
 
-# Benchmark outputs
-bench/*.json
+# Benchmark outputs & local scratch
+benchmarks/*.json
+benchmarks/*.csv
+temps/
 
-# Temporary doc scratch folders
+# Temporary doc scratch folders & machine-local policies
+benchmarks/BENCHMARK_BOUNDARIES.md
 docs/v2/
 docs/v3/
 

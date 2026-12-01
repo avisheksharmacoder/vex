@@ -1,207 +1,148 @@
 # Python Nativeness & Zero-Copy Interop
 
-**Vex** is engineered from the ground up as a Python-native database engine. Rather than treating Python as a secondary wrapper over a standalone daemon or embedding a foreign runtime, Vex implements its interface as a high-performance C-Extension using the CPython C-API.
+**Vex** is engineered from the ground up as an in-process CPython C-API extension (`vex._vex`) compiled directly against the unified V2.0 C11 engine (`src/` with `-DVEX_V2_ENGINE=1`)—zero external daemons, zero TCP sockets, and zero IPC serialization.
 
 ---
 
-## 1. Zero-Overhead C-Extension Architecture
-
-The `vex` module is compiled directly into a single shared object (`.so` / `.dylib` / `.pyd`) with zero external runtime dependencies.
+## 1. Unified In-Process C-Extension Architecture
 
 ```text
-+--------------------------------------------------------------+
-|                    Python Application Process                |
-+--------------------------------------------------------------+
-|  import vex                                                  |
-|  db = vex.open("data.wal")                                   |
-|                                                              |
-|  +--------------------+      +----------------------------+  |
-|  | Python Object      | ---> | C Extension (vex_py.c)     |  |
-|  | - Database         |      | - Fast PyArg unpacking     |  |
-|  | - Result           |      | - GIL-release boundaries   |  |
-|  | - ColumnView       |      | - PEP 3118 Buffer Protocol |  |
-|  +--------------------+      +----------------------------+  |
-|                                            |                 |
-|                                            v                 |
-|                              +----------------------------+  |
-|                              | Vex Engine Core (C11)      |  |
-|                              | - 64B-aligned Column Chunks|  |
-|                              | - Multicore Morsel Pool    |  |
-|                              | - EBR Snapshot Catalog     |  |
-|                              +----------------------------+  |
-+--------------------------------------------------------------+
++-------------------------------------------------------------------+
+|                      CPython Process (3.11–3.15 / 3.14t)          |
++-------------------------------------------------------------------+
+|  import vex                                                       |
+|  db = vex.open("./data", max_memory_bytes=64*1024*1024)           |
+|                                                                   |
+|  +-----------------------+      +------------------------------+  |
+|  | Python Types (vex_py.c)| ---> | CPython C-API & Arrow Layer  |  |
+|  | - Database / tx()      |      | - Py_BEGIN_ALLOW_THREADS     |  |
+|  | - Transaction (RYOW)   |      | - PEP 3118 Py_buffer         |  |
+|  | - Result               |      | - Arrow C Schema/Stream/Array|  |
+|  | - ColumnView           |      | - PEP 489/573 & Critical Sec.|  |
+|  +-----------------------+      +------------------------------+  |
+|                                                |                  |
+|                                                v                  |
+|                                 +------------------------------+  |
+|                                 | Vex V2.0 C11 Core (src/)     |  |
+|                                 | - Hot RAM + Cold mmap (.vx)  |  |
+|                                 | - EBR COW Catalog + OCC TX   |  |
+|                                 | - Streaming Vector Pipeline  |  |
+|                                 +------------------------------+  |
++-------------------------------------------------------------------+
 ```
-
-There are no TCP network sockets, no serialization over IPC, and no intermediate flatbuffer overhead.
 
 ---
 
-## 2. GIL-Free Execution
+## 2. GIL-Free Execution & Free-Threaded Python Support
 
-The Python Global Interpreter Lock (GIL) serializes thread execution, which often bottlenecks analytical processing in mixed Python/C applications.
+Every database engine boundary drops the Python GIL via `Py_BEGIN_ALLOW_THREADS` / `Py_END_ALLOW_THREADS`:
+* `vex.open()` (directory lock acquisition, `MANIFEST`/`.vx` `mmap` mount, WAL recovery)
+* `db.q()` / `tx.q()` (lexing, binding, planning, streaming/spilling execution, WAL commit)
+* `db.put()` / `tx.put()` (structured row writes into Hot RAM + WAL or active transaction RYOW buffer)
+* `db.checkpoint()`, `db.stats()`, `db._verify_all_segments_crc()`, `tx.commit()`, `tx.rollback()`, and `db.close()`
 
-Vex systematically releases the GIL around every compute-heavy and I/O-bound operation using `Py_BEGIN_ALLOW_THREADS` and `Py_END_ALLOW_THREADS`:
-
-```c
-Py_BEGIN_ALLOW_THREADS
-res = vx_db_query(db, query_str, params, nparams, sync);
-Py_END_ALLOW_THREADS
-```
-
-### Benefits for Modern Python Architectures:
-* **Asyncio & FastAPI**: Slow queries or bulk inserts in worker threads never starve the async event loop serving HTTP traffic.
-* **Multithreaded Analytical Servers**: 32 concurrent Python threads can query the engine simultaneously, driving multi-core CPU utilization to 100% across all cores.
-* **Background Checkpoints**: Calling `db.checkpoint()` flushes and compacts gigabytes of data to disk completely in the background without causing jitter in Python application threads.
+### Free-Threaded (`3.14t`/`3.15t`) & Subinterpreter Safety
+* **PEP 489 & PEP 573:** Uses multi-phase module initialization (`Py_mod_exec`) and per-module state (`VexModState`) with zero mutable global Python state.
+* **`Py_MOD_GIL_NOT_USED` & `Py_MOD_PER_INTERPRETER_GIL_SUPPORTED`:** Declares native no-GIL compatibility; per-transaction lifetimes use `Py_BEGIN_CRITICAL_SECTION` guards, `Result` lazily stitches multi-batch columns under `flat_mu` (`vx_result_t`), and `Database` uses an atomic `op_state` close gate (`vex_db_enter()` / `vex_db_leave()`) so `db.close()` waits cleanly for in-flight threads before teardown.
 
 ---
 
-## 3. Zero-Copy Memory Sharing (PEP 3118)
+## 3. Zero-Copy Exports: PEP 3118 & Arrow C Interfaces
 
-When passing analytical query results to NumPy, Polars, or PyTorch, conventional databases serialize column rows into Python tuples or dictionaries, allocating millions of ephemeral Python objects that overwhelm the garbage collector.
+### 3.1 PEP 3118 Buffer Protocol (`ColumnView`)
 
-Vex implements the **PEP 3118 Buffer Protocol** on `ColumnView`.
+For numeric (`i64` `"q"`, `u64` `"Q"`, `f64` `"d"`) and boolean (`"?"`) columns, `ColumnView` implements `__buffer__` (`vex_colview_getbuffer` in [python/vex_py.c](../python/vex_py.c)) and `.np()`:
 
 ```python
 res = db.q("orders price, quantity")
 
-# 1. Zero-copy NumPy ndarray
+# Read-only 1D NumPy ndarray view over 64B-aligned C memory
 prices_np = res["price"].np()
 
-# 2. Standard Python memoryview
-raw_view = memoryview(res["quantity"])
+# Standard Python memoryview
+qty_mv = memoryview(res["quantity"])
 ```
 
-### Buffer Protocol Export Implementation:
-In `python/vex_py.c`, `column_getbuffer` maps the internal 64-byte aligned C memory vector directly into a Python `Py_buffer`:
+* Under the hood, `vex_colview_create()` acquires a contiguous `vx_vec_t` via `vx_result_get_contiguous_col()`:
+  * When `res.nbatches <= 1`, this returns the underlying batch buffer **zero-copy**.
+  * When `res.nbatches > 1`, `flat_arena` lazily stitches multi-batch chunks into a contiguous 1D array on first `ColumnView` access (thread-safe via `flat_mu`).
+* `ColumnView` exposes immutable `shape`/`strides` pointers on `Py_buffer`, refuses `PyBUF_WRITABLE` cleanly with `BufferError`, and rejects buffer export on `str` columns cleanly (`TypeError` — use `.to_list()` or Arrow StringView).
 
-```c
-static int column_getbuffer(PyVexColumn *self, Py_buffer *view, int flags) {
-    // 1. Verify read-only export constraints
-    if ((flags & PyBUF_WRITABLE) == PyBUF_WRITABLE) {
-        PyErr_SetString(PyExc_BufferError, "Vex column buffers are read-only");
-        return -1;
-    }
+### 3.2 Zero-Copy Arrow C Data & C Stream ([python/vex_arrow.c](../python/vex_arrow.c))
 
-    // 2. Map C data pointer directly
-    view->buf = (void *)col->data;
-    view->len = (Py_ssize_t)res->nrows * elem_size;
-    view->readonly = 1;
-    view->itemsize = elem_size;
-    view->format = type_format_char(col->type); // 'd', 'q', 'Q', '?'
-    view->ndim = 1;
-    view->shape = self->shape;
-    view->strides = self->strides;
+For multi-batch results and string columns without intermediate stitching or Python object boxing, `Result` and `ColumnView` implement standard Arrow C PyCapsules directly in C (with zero `pyarrow` build/runtime dependency):
 
-    // 3. Pin lifetime
-    Py_INCREF((PyObject *)self);
-    view->obj = (PyObject *)self;
-    return 0;
-}
-```
+* `res.__arrow_c_schema__()` $\to$ `ArrowSchema` capsule
+* `res.__arrow_c_stream__()` $\to$ `ArrowArrayStream` capsule (yields each `vx_res_batch_t` directly chunk-by-chunk, zero-copy)
+* `col.__arrow_c_array__()` $\to$ `(ArrowSchema, ArrowArray)` tuple
 
-### Performance Comparison: 10,000,000 Rows Export
-
-| Mechanism | Memory Overhead | Time |
-| :--- | :---: | :---: |
-| **Python Dicts (`res.dicts()`)** | ~800 MB (10M dicts) | ~2.400s |
-| **Python Tuples (`res.rows()`)** | ~480 MB (10M tuples) | ~1.150s |
-| **Vex Zero-Copy NumPy (`col.np()`)** | **0 Bytes** (direct view) | **< 0.0001s** |
+`VX_TYPE_STR` exports natively as 16-byte **Arrow StringView (`"vz"`)**, exposing `vx_strview_t` values and `vx_strpool_t` variadic buffers directly to Polars, PyArrow, and DuckDB, while numeric/bool null validity bitmaps (`1 = valid, 0 = null`) match Arrow's validity buffer polarity bit-for-bit.
 
 ---
 
-## 4. Lifetime Pinning & Memory Safety
+## 4. Lifetime Pinning Across Python, NumPy & Arrow
 
-Exposing raw C pointers directly to Python memoryviews introduces a critical risk: **Use-After-Free (UAF)** if the user closes the database or the `Result` object is garbage collected while a NumPy array is still in use.
-
-Vex solves this through **hierarchical reference pinning**:
+Exporting raw C buffers introduces UAF risk if the caller drops `Result` or closes `db` while a NumPy array or Arrow table still references the memory. Vex prevents UAF through atomic `vx_owner_t` reference counting:
 
 ```mermaid
 graph TD
-    NumPy["numpy.ndarray / memoryview"] -->|Holds Py_buffer.obj reference| ColView["PyVexColumn"]
-    ColView -->|Holds strong reference (Py_INCREF)| Res["PyVexResult"]
-    Res -->|Holds C vx_result_t*| Cat["vx_catalog_t snapshot"]
-    Cat -->|EBR Pinned| Chunk["vx_chunk_t Column Arrays"]
+    Consumer["NumPy ndarray / memoryview / Arrow consumer"] -->|Py_buffer.obj or Capsule release| Holder["PyVexColumnView or Arrow private_data"]
+    Holder -->|Py_INCREF res_obj + vx_owner_retain| VecOwner["vx_vec_t.owner / vx_result_t.hdr (vx_owner_t)"]
+    VecOwner -->|Retains backing storage| Backing["Hot vx_chunk_t / flat_arena / Cold mmap .vx"]
 ```
 
-1. When a `ColumnView` exports a buffer, it increments its own reference count.
-2. The `PyVexColumn` holds a strong pointer to the parent `PyVexResult`.
-3. The `vx_result_t` structure maintains a reference to the underlying EBR catalog snapshot.
-4. Even if the user executes:
-   ```python
-   res = db.q("orders price")
-   arr = res["price"].np()
-   del res
-   db.close()
-   ```
-   The column memory buffer **remains valid and pinned** in RAM. The physical chunks are only retired and reclaimed by EBR after `arr` is completely deleted by Python.
+Even if the caller executes:
+```python
+res = db.q("orders price")
+arr = res["price"].np()
+del res
+db.close()
+```
+the C buffers stay alive until the last Python `memoryview`, `numpy.ndarray`, or Arrow capsule consumer releases its reference, triggering `vx_owner_release()`.
 
 ---
 
-## 5. Fast-Path Ingestion (`db.put`)
+## 5. Fast-Path Structured Ingestion (`db.put`)
 
-For high-frequency logging, telemetry, or streaming ingestion, serializing query strings like:
-```python
-db.q(f"orders += {{ id: {oid}, user_id: {uid}, amount: {amt} }}")
-```
-wastes CPU cycles in string formatting, lexical tokenization, and AST parsing.
-
-Vex provides `db.put()`:
-```python
-db.put("orders", {"id": 101, "user_id": 42, "amount": 99.5, "paid": True}, sync=False)
-```
-
-### Internal Fast Path:
-1. `db.put` inspects the dictionary keys and values in C.
-2. It constructs a binary `vx_put_msg_t` containing raw column values.
-3. It pushes the message directly into the thread's SPSC write mesh ring buffer.
-4. Parsing, AST allocation, and lexing are completely bypassed.
-
----
-
-## 6. Context Manager & Connection Management
-
-Vex conforms to Python's context management protocol (`__enter__` / `__exit__`):
+To avoid VQL string formatting and parsing overhead during structured ingestion, `db.put()` inspects Python dict entries directly via `PyDict_Next`, converts Python `None`, `bool`, `int`, `float`, and UTF-8 `str` into `vx_val_t` structs, and calls `vx_db_put_row()` with the GIL released:
 
 ```python
-with vex.open("analytics.wal", workers=8) as db:
-    db.q("table events { id: u64 key, payload: str }", sync=True)
-    db.put("events", {"id": 1, "payload": "startup"})
-# Automatically flushes pending writes and releases file locks on exit
+db.put("orders", {"id": 101, "user_id": 42, "amount": 99.5, "paid": True})
 ```
 
 ---
 
-## 7. Parameterized Bindings
+## 6. Parameterized Bindings & Optimistic Transactions
 
-To prevent injection attacks and avoid error-prone manual escaping of string and binary data, parameters bind directly via keyword arguments:
-
+### Parameterized Queries (`$param`)
 ```python
-min_val = 50.0
-target_country = "IN"
-
 res = db.q(
     "users[age >= $min, country == $country] name, age",
-    min=min_val,
-    country=target_country,
+    min=50.0,
+    country="IN",
 )
 ```
+Keyword arguments bind directly into `vx_param_t` values with zero string interpolation.
 
-Values are unpacked directly into native C `vx_val_t` structs matching the query's parameter tokens without string interpolation.
+### Optimistic ACID Transactions (`with db.tx():`)
+```python
+with vex.open("./bank_db") as db:
+    with db.tx() as tx:
+        tx.put("accounts", {"id": 1, "balance": 900})
+        # Concurrent db.q(...) on the same thread automatically shares this TLS transaction
+```
+Uncommitted writes stay visible inside the transaction (RYOW). Exiting cleanly commits atomically (`VX_WAL_OP_TX_BATCH`); raising an exception rolls back cleanly; write-set conflicts raise `vex.VexConflictError`.
 
 ---
 
-## 8. Type Stubs & Modern Tooling (PEP 561)
+## 7. Directory-Based Context Management & PEP 561 Typing
 
-Vex includes a `py.typed` marker file and a comprehensive type stub interface ([python/vex.pyi](file:///home/avisheks/Documents/dibs/vex/python/vex.pyi)):
-
-* Autocompletion and full signature hinting in VS Code, PyCharm, and Neovim.
-* Strict static type verification under `mypy` and `pyright`.
-* Typed dictionaries for engine statistics:
+* `vex.open(path=None, *, max_memory_bytes=0, work_mem_bytes=..., wal_sync=True)` opens or creates a V2 database directory (`os.PathLike` supported; `path=None` creates an isolated temporary directory removed on `close()`). Legacy V1 kwargs (`workers`, `chunk_rows`, `max_readers`, `flush_interval_us`, `fsync`) remain accepted for backward compatibility.
+* Vex ships [vex/py.typed](../vex/py.typed) and [vex/\_\_init\_\_.pyi](../vex/__init__.pyi) for `mypy`, `pyright`, and IDE type checking:
   ```python
-  from vex import Database, StatsDict
+  import vex
 
-  def check_health(db: Database) -> None:
-      stats: StatsDict = db.stats()
-      print(f"WAL LSN: {stats['wal_lsn']}, Checkpoints: {stats['checkpoints']}")
+  with vex.open("./analytics_db") as db:
+      stats = db.stats()
+      print(f"LSN: {stats['lsn']}, Checkpointed: {stats['checkpoint_lsn']}, Segments: {stats['n_cold_segments']}")
   ```
-

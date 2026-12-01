@@ -404,7 +404,9 @@ class TempVexSession:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         assert last_res is not None
         cols = tuple(last_res.columns)
-        dtypes = tuple(last_res[i].dtype for i in range(last_res.ncols))
+        dtypes = tuple(getattr(last_res, "dtypes", ()))
+        if len(dtypes) != len(cols):
+            dtypes = tuple(last_res[c].dtype for c in cols)
         return QuerySnapshot(
             columns=cols,
             dtypes=dtypes,

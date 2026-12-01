@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "vx_platform_win32.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -14,13 +15,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
 #include <unistd.h>
+#endif
+#include "vx_alloc.h"
+#include "vx_crc32.h"
 #include "vx_idx.h"
 #include "vx_failpoint.h"
-
-extern uint32_t vx_crc32_update(uint32_t crc, const void *buf, size_t len);
 
 #define VX_ART_MAX_DEPTH_GUARD 4096u
 
@@ -338,16 +341,16 @@ vx_status_t vx_art_build_file(const char *final_path, uint32_t table_id, uint32_
     int  tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
     if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) { st = VX_ERR_INVALID; goto cleanup; }
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = vx_open_bin(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { st = VX_ERR_IO; goto cleanup; }
 
     st = vx_art_write_all(fd, buf.data, buf.len);
     if (st == VX_OK && vx_art_fdatasync(fd) != 0) st = VX_ERR_IO;
     if (close(fd) != 0 && st == VX_OK) st = VX_ERR_IO;
 
-    if (st == VX_OK && rename(tmp_path, final_path) != 0) st = VX_ERR_IO;
+    if (st == VX_OK && vx_rename_atomic(tmp_path, final_path) != 0) st = VX_ERR_IO;
     if (st == VX_OK) VX_FAILPOINT("idx_post_rename_pre_man");
-    if (st != VX_OK) (void)unlink(tmp_path);
+    if (st != VX_OK) (void)vx_unlink(tmp_path);
 
 cleanup:
     free(groups);
@@ -356,79 +359,16 @@ cleanup:
 }
 
 /* ============================================================================
- * 2. Zero-Deserialization mmap Loader (vx_art_open)
+ * 2. Zero-Deserialization mmap Loader (delegates to unified vx_idx_open)
  * ============================================================================ */
-static void vx_idx_file_destroy(vx_owner_t *owner) {
-    vx_idx_file_t *f = (vx_idx_file_t *)owner;
-    if (!f) return;
-    if (f->mmap_base && f->mmap_base != MAP_FAILED && f->mmap_len > 0) {
-        (void)munmap((void *)(uintptr_t)f->mmap_base, f->mmap_len);
-    }
-    if (f->fd >= 0) close(f->fd);
-    if (f->file_path) {
-        if (atomic_load_explicit(&f->unlink_on_destroy, memory_order_acquire)) {
-            (void)unlink(f->file_path);
-        }
-        free(f->file_path);
-    }
-    free(f);
-}
-
 vx_status_t vx_art_open(const char *path, vx_idx_file_t **out_idx) {
-    if (!path || !out_idx) return VX_ERR_INVALID;
-    *out_idx = NULL;
-
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return VX_ERR_IO;
-
-    struct stat sb;
-    if (fstat(fd, &sb) != 0 || sb.st_size < (off_t)sizeof(vx_idx_hdr_t)) {
-        close(fd);
+    vx_status_t st = vx_idx_open(path, out_idx);
+    if (st != VX_OK) return st;
+    if ((*out_idx)->file_hdr->kind != VX_IDX_KIND_ART) {
+        vx_idx_close(*out_idx);
+        *out_idx = NULL;
         return VX_ERR_CORRUPT;
     }
-
-    const size_t fsize = (size_t)sb.st_size;
-    void        *map   = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (map == MAP_FAILED) { close(fd); return VX_ERR_IO; }
-
-    const vx_idx_hdr_t *hdr = (const vx_idx_hdr_t *)map;
-    if (memcmp(hdr->magic, VX_IDX_MAGIC, 8u) != 0 ||
-        hdr->version != VX_IDX_VERSION ||
-        hdr->kind != VX_IDX_KIND_ART ||
-        hdr->file_bytes != (uint64_t)fsize ||
-        hdr->aux_param > VX_ART_MAX_DEPTH_GUARD) {
-        munmap(map, fsize);
-        close(fd);
-        return VX_ERR_CORRUPT;
-    }
-
-    uint32_t crc = vx_crc32_update(0u, map, 56u);
-    if (fsize > sizeof(vx_idx_hdr_t)) {
-        crc = vx_crc32_update(crc, (const uint8_t *)map + sizeof(vx_idx_hdr_t),
-                              fsize - sizeof(vx_idx_hdr_t));
-    }
-    if (crc != hdr->file_crc32) {
-        munmap(map, fsize);
-        close(fd);
-        return VX_ERR_CORRUPT;
-    }
-
-    vx_idx_file_t *idx = (vx_idx_file_t *)calloc(1u, sizeof(*idx));
-    if (!idx) { munmap(map, fsize); close(fd); return VX_ERR_OOM; }
-
-    vx_owner_init(&idx->hdr, VX_OWN_INDEX, vx_idx_file_destroy);
-    atomic_init(&idx->unlink_on_destroy, false);
-    idx->fd        = fd;
-    idx->mmap_base = (const uint8_t *)map;
-    idx->mmap_len  = fsize;
-    idx->file_hdr  = hdr;
-
-    size_t plen = strlen(path);
-    idx->file_path = (char *)malloc(plen + 1u);
-    if (!idx->file_path) { vx_owner_release(&idx->hdr); return VX_ERR_OOM; }
-    memcpy(idx->file_path, path, plen + 1u);
-
-    *out_idx = idx;
     return VX_OK;
 }
 

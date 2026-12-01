@@ -121,8 +121,9 @@ static uint64_t mock_alloc_seg_id(void *db_ctx) {
     return db->next_seg_id++;
 }
 
-static vx_status_t mock_snapshot_flush(void *db_ctx, vx_flush_batch_t *out_batch) {
+static vx_status_t mock_snapshot_flush(void *db_ctx, bool force_all, vx_flush_batch_t *out_batch) {
     (void)db_ctx;
+    (void)force_all;
     out_batch->flush_lsn = 100;
     out_batch->n_tables = 1;
     out_batch->tables = (vx_flush_table_snap_t *)calloc(1, sizeof(vx_flush_table_snap_t));
@@ -178,13 +179,13 @@ static vx_status_t mock_commit_flush_manifest(void *db_ctx, const vx_flush_batch
 }
 
 static vx_status_t mock_swap_flush_catalog(void *db_ctx, const vx_flush_batch_t *batch,
-                                           vx_seg_t *const *new_segs, uint32_t n_new_segs,
+                                           const vx_seg_bundle_t *new_bundles, uint32_t n_new_segs,
                                            size_t *out_freed_hot_bytes) {
     mock_db_t *db = (mock_db_t *)db_ctx;
     db->swap_flush_calls++;
     (void)batch;
     assert(n_new_segs == 1);
-    assert(new_segs[0] != NULL);
+    assert(new_bundles != NULL && new_bundles[0].seg != NULL);
     *out_freed_hot_bytes = 4096;
     return VX_OK;
 }
@@ -376,14 +377,15 @@ static vx_status_t mock_commit_compact_manifest(void *db_ctx, const vx_compact_p
 }
 
 static vx_status_t mock_swap_compact_catalog(void *db_ctx, const vx_compact_plan_t *plan,
-                                             vx_seg_t *new_seg, const vx_man_seg_t *new_meta,
+                                             const vx_seg_bundle_t *new_bundle,
+                                             const vx_man_seg_t *new_meta,
                                              vx_delmap_t **new_delmaps, uint64_t *out_caught_up_lsn) {
     (void)db_ctx; (void)plan; (void)new_meta;
     g_compact_swap_calls++;
-    assert(new_seg != NULL);
+    assert(new_bundle != NULL && new_bundle->seg != NULL);
     *out_caught_up_lsn = 0;
     if (new_delmaps) {
-        for (uint32_t i = 0; i < new_seg->nchunks; ++i) {
+        for (uint32_t i = 0; i < new_bundle->seg->nchunks; ++i) {
             if (new_delmaps[i]) vx_owner_release(&new_delmaps[i]->hdr);
         }
         free(new_delmaps);

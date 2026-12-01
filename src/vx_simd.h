@@ -67,6 +67,14 @@ typedef struct vx_simd_ops {
     vx_agg_minmax_f64_t (*minmax_f64)(const double *col, const uint64_t *validity, const vx_sel_t *sel);
 } vx_simd_ops_t;
 
+extern const vx_simd_ops_t VX_SIMD_SCALAR;
+#if defined(__x86_64__) || defined(_M_X64)
+extern const vx_simd_ops_t VX_SIMD_AVX2;
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+extern const vx_simd_ops_t VX_SIMD_NEON;
+#endif
+
 const vx_simd_ops_t *vx_simd_detect(void);
 const vx_simd_ops_t *vx_simd_scalar_ops(void); /* exposed for CI cross-ISA parity tests */
 

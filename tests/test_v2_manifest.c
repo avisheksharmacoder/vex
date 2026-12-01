@@ -20,6 +20,7 @@
 #include "src/vx_seg.h"
 #include "src/vx_manifest_fmt.h"
 #include "src/vx_manifest.h"
+#include "src/vx_wal.h"
 
 static void dummy_owner_destroy(vx_owner_t *o) {
     (void)o;
@@ -331,78 +332,6 @@ static vx_status_t mock_wal_apply(void *ctx, const vx_wal_frame_t *frame) {
     return VX_OK;
 }
 
-/* Mock WAL frame serializer */
-static void write_mock_wal_frame(int fd, uint64_t lsn, uint32_t op_type, const char *payload) {
-    uint32_t plen = (uint32_t)strlen(payload);
-    uint32_t total = 8 + 4 + 4 + plen + 4; /* lsn(8) + op(4) + len(4) + payload(plen) + crc(4) */
-    uint8_t *buf = (uint8_t *)malloc(total);
-
-    memcpy(buf, &lsn, 8);
-    memcpy(buf + 8, &op_type, 4);
-    memcpy(buf + 12, &plen, 4);
-    memcpy(buf + 16, payload, plen);
-
-    /* CRC over first 16 + plen bytes */
-    uint32_t crc = 0;
-    for (size_t i = 0; i < 16 + plen; ++i) crc = (crc * 31) ^ buf[i];
-    memcpy(buf + 16 + plen, &crc, 4);
-
-    ssize_t nw = write(fd, buf, total);
-    assert(nw == (ssize_t)total);
-    free(buf);
-}
-
-/* Mock WAL frame reader with CRC verification */
-static vx_status_t mock_wal_next(void *ctx, int wal_fd, uint64_t *io_off,
-                                 vx_wal_frame_t *out_frame, bool *out_eof) {
-    (void)ctx;
-    off_t fsz = lseek(wal_fd, 0, SEEK_END);
-    if ((off_t)*io_off >= fsz) {
-        *out_eof = true;
-        return VX_OK;
-    }
-
-    uint64_t rem = (uint64_t)fsz - *io_off;
-    if (rem < 20) { /* Minimum frame size */
-        return VX_ERR_CORRUPT; /* Torn write */
-    }
-
-    uint8_t hdr[16];
-    assert(pread(wal_fd, hdr, 16, (off_t)*io_off) == 16);
-    uint64_t lsn; uint32_t op_type, plen;
-    memcpy(&lsn, hdr, 8);
-    memcpy(&op_type, hdr + 8, 4);
-    memcpy(&plen, hdr + 12, 4);
-
-    uint64_t frame_bytes = 16ULL + (uint64_t)plen + 4ULL;
-    if (rem < frame_bytes) {
-        return VX_ERR_CORRUPT; /* Partial torn write */
-    }
-
-    uint8_t *full = (uint8_t *)malloc((size_t)frame_bytes);
-    assert(pread(wal_fd, full, (size_t)frame_bytes, (off_t)*io_off) == (ssize_t)frame_bytes);
-
-    uint32_t exp_crc;
-    memcpy(&exp_crc, full + 16 + plen, 4);
-    uint32_t calc_crc = 0;
-    for (size_t i = 0; i < 16 + plen; ++i) calc_crc = (calc_crc * 31) ^ full[i];
-
-    if (calc_crc != exp_crc) {
-        free(full);
-        return VX_ERR_CORRUPT; /* Corrupted frame */
-    }
-
-    out_frame->lsn = lsn;
-    out_frame->op_type = op_type;
-    out_frame->payload = NULL; /* Not needed for mock */
-    out_frame->payload_len = plen;
-    *io_off += frame_bytes;
-    *out_eof = false;
-
-    free(full);
-    return VX_OK;
-}
-
 static void test_recover_open_and_wal_heal(void) {
     printf("[5/5] Testing vx_recover_open crash recovery & WAL torn-write auto-healing...\n");
 
@@ -455,30 +384,39 @@ static void test_recover_open_and_wal_heal(void) {
     assert(vx_manifest_publish(dir, &man) == VX_OK);
     vx_manifest_free(&man);
 
-    /* 3. Create app.wal with:
+    /* 3. Create numbered wal_000001.log with:
      *    - frame 1: lsn 40 (<= checkpoint_lsn 50, skipped)
      *    - frame 2: lsn 60 (> checkpoint_lsn, replayed)
      *    - frame 3: lsn 70 (> checkpoint_lsn, replayed)
      *    - torn trailing bytes (crash during frame 4) */
+    vx_wal_mgr_t *seed_wal = NULL;
+    assert(vx_wal_mgr_open_and_recover(dir, 0ULL, 0ULL, false, NULL, NULL, &seed_wal, NULL) == VX_OK);
+    const char *p40 = "insert user 40";
+    const char *p60 = "insert user 60";
+    const char *p70 = "insert user 70";
+    assert(vx_wal_mgr_append(seed_wal, 40, VX_WAL_OP_PUT_ROW, (const uint8_t *)p40, (uint32_t)strlen(p40)) == VX_OK);
+    assert(vx_wal_mgr_append(seed_wal, 60, VX_WAL_OP_PUT_ROW, (const uint8_t *)p60, (uint32_t)strlen(p60)) == VX_OK);
+    assert(vx_wal_mgr_append(seed_wal, 70, VX_WAL_OP_PUT_ROW, (const uint8_t *)p70, (uint32_t)strlen(p70)) == VX_OK);
+    assert(vx_wal_mgr_close(seed_wal) == VX_OK);
+
     char wal_path[512];
-    snprintf(wal_path, sizeof(wal_path), "%s/app.wal", dir);
-    int wfd = open(wal_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    assert(wfd >= 0);
-    write_mock_wal_frame(wfd, 40, 1, "insert user 40");
-    write_mock_wal_frame(wfd, 60, 1, "insert user 60");
-    write_mock_wal_frame(wfd, 70, 1, "insert user 70");
-    off_t valid_end = lseek(wfd, 0, SEEK_CUR);
+    snprintf(wal_path, sizeof(wal_path), "%s/wal_000001.log", dir);
+    struct stat wal_sb_before;
+    assert(stat(wal_path, &wal_sb_before) == 0);
+    off_t valid_end = wal_sb_before.st_size;
 
     /* Append 7 bytes of garbage representing torn write */
-    assert(write(wfd, "torn_tail_bytes", 7) == 7);
+    int wfd = open(wal_path, O_WRONLY | O_APPEND);
+    assert(wfd >= 0);
+    assert(write(wfd, "torn_ta", 7) == 7);
     close(wfd);
 
-    /* 4. Recover */
+    /* 4. Recover via vx_recover_open (delegates <dir>/LOCK + WAL replay to vx_wal.c) */
     g_wal_replayed_count = 0;
     vx_recovery_state_t rs;
-    vx_status_t st = vx_recover_open(dir, mock_wal_next, NULL, mock_wal_apply, NULL, &rs);
+    vx_status_t st = vx_recover_open(dir, mock_wal_apply, NULL, &rs);
     assert(st == VX_OK);
-    assert(rs.wal_fd >= 0);
+    assert(rs.wal != NULL);
     assert(rs.nmounted == 1);
     assert(rs.mounted[0].seg != NULL);
     assert(rs.mounted[0].seg->file_hdr->segment_id == 1);
@@ -487,16 +425,15 @@ static void test_recover_open_and_wal_heal(void) {
     assert(g_wal_replayed_count == 2);
     assert(rs.wal_healed_tail == true);
     assert(rs.max_lsn == 70);
-    assert(rs.wal_valid_len == (uint64_t)valid_end);
 
-    /* Verify app.wal was truncated to remove torn write */
+    /* Verify wal_000001.log was truncated to remove torn write */
     struct stat wal_sb;
     assert(stat(wal_path, &wal_sb) == 0);
     assert(wal_sb.st_size == valid_end);
 
-    /* Verify second open fails due to flock */
+    /* Verify second open fails due to <dir>/LOCK flock */
     vx_recovery_state_t rs2;
-    st = vx_recover_open(dir, mock_wal_next, NULL, mock_wal_apply, NULL, &rs2);
+    st = vx_recover_open(dir, mock_wal_apply, NULL, &rs2);
     assert(st == VX_ERR_IO);
 
     /* Cleanup */

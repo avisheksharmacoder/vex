@@ -1,41 +1,23 @@
-# Vex AI Agent Orientation (`aidocs/`)
+# Vex Codebase Navigation (`aidocs/`)
 
-Welcome. This directory is a concise, code-verified map for AI coding agents exploring **Vex** (a zero-dependency C11 columnar database engine with Python C-API bindings).
+Vex is a zero-dependency C11 out-of-core columnar database engine (`src/`) with WAL persistence (`VXWL02`/`VXW2`), atomic `MANIFEST` + immutable `VXSEG02` `.vx` cold segments, companion `.idx` Hash/ART secondary indexes, cost-based query optimization (`vx_plan.c`), streaming vectorized execution (`VX_BATCH_CAP = 4096`), OCC multi-statement transactions (`vx_tx.c`), and free-threaded-ready CPython bindings (`vex._vex`) with zero-copy PEP 3118 and Arrow C Data/Stream export.
 
-> [!IMPORTANT]
-> **Read These Two Facts Before Making Any Edits:**
-> 1. **Dual-Engine State:** The active build ([Makefile](file:///home/avisheks/Documents/dibs/vex/Makefile) and [python/setup.py](file:///home/avisheks/Documents/dibs/vex/python/setup.py)) still compiles and runs the **V1.0 engine** (`include/` + `src/vx_db.c` + `src/vx_exec.c`). Most **V2.0 modules** (M11–M17) live alongside it in `src/` as standalone, unit-tested components that are **not yet wired** into `vx_db.c`, `vx_exec.c`, or `python/vex_py.c`.
-> 2. **Strict Testing Policy:** **NEVER** create, propose, or execute multi-gigabyte (`>= 1 GB`) datasets, benchmarks, or soak tests. Follow [docs/testing_policy.md](file:///home/avisheks/Documents/dibs/vex/docs/testing_policy.md) strictly by shrinking memory/chunk budgets over small datasets (`<= 50 MB`).
+> [!NOTE]
+> **V2 Unified Architecture Complete:** Both the C library ([Makefile](../Makefile)) and `vex._vex` ([setup.py](../setup.py) with `-DVEX_V2_ENGINE=1`) compile directly from the unified V2 `src/` tree (legacy `include/` headers on disk are no longer used by V2 builds).
 
----
+## Quick Links
 
-## Recommended Reading Order
+* **[current_status.md](current_status.md)** — Verified build, test, sanitizer, and Python suite baseline plus remaining legacy caveats.
+* **[architecture.md](architecture.md)** — Unified V2 C11 storage, WAL, transaction, planner, pipeline, SIMD, and Python extension layers.
+* **[module_map.md](module_map.md)** — Module index across `src/`, `python/`, `vex/`, tests, and CI workflows (plus uncompiled legacy V1 files on disk).
+* **[build_and_test.md](build_and_test.md)** — Exact `Makefile` C/sanitizer/V2/Python targets, `PYTHON=` overrides, TSan ASLR rules, and SIMD verification.
+* **[docs/v2-engine/README.md](../docs/v2-engine/README.md)** — V2 milestones (`M11`–`M18` Completed), critical-path specs, and changelog.
+* **[docs/benchmarks/vex_v2_showdown_and_v1_comparison.md](../docs/benchmarks/vex_v2_showdown_and_v1_comparison.md)** — V2 head-to-head benchmarks vs DuckDB, Polars, SQLite3, SurrealDB, and V1 baseline ([benchmarks/](../benchmarks/)).
+* **[docs/testing_policy.md](../docs/testing_policy.md)** — Mandatory testing policy prohibiting multi-gigabyte (`>= 1 GB`) runs (`<= 50 MB` datasets; small `max_memory_bytes` / `work_mem_bytes`).
 
-1. **[docs/testing_policy.md](file:///home/avisheks/Documents/dibs/vex/docs/testing_policy.md)** — Mandatory limits on dataset sizes, memory budgets, and benchmark/soak prohibitions.
-2. **[architecture.md](file:///home/avisheks/Documents/dibs/vex/aidocs/architecture.md)** — Active V1 execution/storage architecture, V2 modular architecture, and the `include/` vs `src/` header-name collision pitfall.
-3. **[module_map.md](file:///home/avisheks/Documents/dibs/vex/aidocs/module_map.md)** — Complete inventory of `include/`, `src/`, `python/`, `tests/`, `fuzz/`, `docs/`, and `.github/`, labeled as **Wired (V1)** vs **Standalone (V2)**.
-4. **[build_and_test.md](file:///home/avisheks/Documents/dibs/vex/aidocs/build_and_test.md)** — Exact build, ASan/UBSan, TSan (`setarch -R`), Python `pytest`, and standalone V2 binary commands.
-5. **[current_status.md](file:///home/avisheks/Documents/dibs/vex/aidocs/current_status.md)** — Observed test failures, V1-to-V2 shims/stubs in `python/vex_py.c`, and remaining integration specs (`docs/v2/24`–`39`).
+## Key Rules for Agents
 
----
-
-## Repository Snapshot
-
-| Area | Path | Purpose |
-| :--- | :--- | :--- |
-| **V1 Public Headers** | [include/](file:///home/avisheks/Documents/dibs/vex/include) | Headers for the currently wired V1 C11 engine |
-| **C Engine Sources** | [src/](file:///home/avisheks/Documents/dibs/vex/src) | Active V1 engine files + standalone V2 modules and V2 headers |
-| **Python Package & Extension** | [python/](file:///home/avisheks/Documents/dibs/vex/python) | CPython extension ([vex_py.c](file:///home/avisheks/Documents/dibs/vex/python/vex_py.c)), Arrow exporter ([vex_arrow.c](file:///home/avisheks/Documents/dibs/vex/python/vex_arrow.c)), `vex` PEP 561 package, CLI |
-| **Test Suite** | [tests/](file:///home/avisheks/Documents/dibs/vex/tests) | V1 C/Python tests (`test_m1`–`test_m10`), CLI tests, V2 C unit/TSan/OOM tests, V2 Python harness |
-| **Fuzz Targets** | [fuzz/](file:///home/avisheks/Documents/dibs/vex/fuzz) | libFuzzer targets for parser (`fuzz_parser.c`) and WAL (`fuzz_wal.c`) |
-| **Docs & Specs** | [docs/](file:///home/avisheks/Documents/dibs/vex/docs) | User/V1 docs, [v2-engine tracker](file:///home/avisheks/Documents/dibs/vex/docs/v2-engine/README.md), V2 design specs (`docs/v2/`), future V3 drafts (`docs/v3/`) |
-| **Build & CI** | [Makefile](file:///home/avisheks/Documents/dibs/vex/Makefile), [.github/workflows/ci.yml](file:///home/avisheks/Documents/dibs/vex/.github/workflows/ci.yml) | Currently builds V1 targets (`m1`–`m10`, `build-py`, `fuzz-*`) |
-
----
-
-## Fast-Path Rules for Editing Code
-
-* **Before editing a C file in `src/`**, check whether it is **V1-wired** (compiled by `Makefile` / `setup.py` with `-Iinclude`) or **V2-standalone** (compiled with `-Isrc` or relative `"vx_*.h"`). Never mix `include/vx_chunk.h` and `src/vx_chunk.h` types in the same translation unit.
-* **When running TSan binaries on Linux**, prefix execution with `setarch $(uname -m) -R` to prevent `FATAL: ThreadSanitizer: unexpected memory mapping` caused by ASLR.
-* **Preserve V1 compatibility**: All M6, M7, M9, M10, and CLI tests form the compatibility floor; check `make test-m9-mem`, `make test-m10-mem`, and `PYTHONPATH=python pytest -v tests/test_m6_python.py tests/test_m7_p0.py tests/test_m9_release.py tests/test_m10_audit.py tests/test_cli.py`.
-
+1. **V2 Single Source Tree (`src/`):** Compile V2 `CORE_SRCS` (39 portable `.c` files) plus `src/vx_simd_avx2.c` (`-mavx2` on `x86_64`) or `src/vx_simd_neon.c` (`aarch64`). Never compile uncompiled legacy V1 units still sitting on disk (`src/vx_spsc.c`, `src/vx_log.c`, `src/vx_wmesh.c`, `src/vx_snap.c`).
+2. **Isolate AVX2 Object Compilation:** Keep `-mavx2` / `/arch:AVX2` strictly scoped to `src/vx_simd_avx2.c` so non-AVX2 hosts do not fault before runtime `vx_simd_detect()`.
+3. **Preserve Header/Struct ABI:** `vx_strview_t` (16B Arrow StringView), `VXSEG02`, `VXMAN02`, `VXDEL02`, `VXWL02`, and companion `.idx` layouts have `_Static_assert` checks—verify `make check` and `make check-v2` after any structural edits.
+4. **Ignore `docs/v3/` Unless Requested:** Leave `docs/v3/` untouched when working on V2 documentation or maintenance.

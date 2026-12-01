@@ -5,11 +5,15 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "vx_platform_win32.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 #include "vx_bg.h"
+#include "vx_alloc.h"
 #include "vx_failpoint.h"
 
 static void vx_compact_plan_free(vx_compact_plan_t *p) {
@@ -28,6 +32,8 @@ static void vx_compact_plan_free(vx_compact_plan_t *p) {
         }
         free(p->victims);
     }
+    free(p->owned_col_types);
+    vx_idx_specs_free(p->idx_specs, p->n_idx_specs);
     memset(p, 0, sizeof(*p));
 }
 
@@ -84,7 +90,7 @@ vx_status_t vx_compact_catchup_deletes(const vx_compact_victim_t *victim,
 /* ============================================================================
  * Single Leveled Compaction Pass
  * ============================================================================ */
-vx_status_t vx_compactor_run_once(vx_compactor_t *c, bool *out_did_work) {
+static vx_status_t vx_compactor_run_once_impl(vx_compactor_t *c, bool *out_did_work) {
     if (out_did_work) *out_did_work = false;
     if (!c || !c->ops) return VX_ERR_INVALID;
 
@@ -111,7 +117,8 @@ vx_status_t vx_compactor_run_once(vx_compactor_t *c, bool *out_did_work) {
                                                                   sizeof(*all_chunks));
     const vx_delmap_t **all_delmaps = (const vx_delmap_t **)calloc(total_chunks ? total_chunks : 1u,
                                                                    sizeof(*all_delmaps));
-    vx_seg_t           *new_seg     = NULL;
+    vx_seg_bundle_t     new_bundle;
+    memset(&new_bundle, 0, sizeof(new_bundle));
     vx_delmap_t       **new_delmaps = NULL;
     uint32_t            new_nchunks = 0;
 
@@ -171,11 +178,16 @@ vx_status_t vx_compactor_run_once(vx_compactor_t *c, bool *out_did_work) {
         st = vx_seg_write(new_path, &wcfg, &winfo);
         if (st != VX_OK) goto cleanup;
 
-        st = vx_fsync_dir(c->dir_path);
-        if (st != VX_OK) { (void)unlink(new_path); goto cleanup; }
-
+        vx_seg_t *new_seg = NULL;
         st = vx_seg_open(new_path, &new_seg);
-        if (st != VX_OK) { (void)unlink(new_path); goto cleanup; }
+        if (st != VX_OK) { (void)vx_unlink(new_path); goto cleanup; }
+
+        st = vx_build_seg_bundle_idxs(c->dir_path, new_seg, plan.idx_specs, plan.n_idx_specs,
+                                      &new_bundle);
+        if (st != VX_OK) goto cleanup;
+
+        st = vx_fsync_dir(c->dir_path);
+        if (st != VX_OK) goto cleanup;
 
         new_nchunks = new_seg->nchunks;
         if (new_nchunks > 0) {
@@ -205,7 +217,8 @@ vx_status_t vx_compactor_run_once(vx_compactor_t *c, bool *out_did_work) {
     st = c->ops->commit_compact_manifest(c->db_ctx, &plan, has_new_seg ? &new_meta : NULL);
     if (st == VX_OK) {
         uint64_t caught_lsn = 0;
-        st = c->ops->swap_compact_catalog(c->db_ctx, &plan, new_seg,
+        st = c->ops->swap_compact_catalog(c->db_ctx, &plan,
+                                          has_new_seg ? &new_bundle : NULL,
                                           has_new_seg ? &new_meta : NULL,
                                           new_delmaps, &caught_lsn);
     }
@@ -228,13 +241,19 @@ cleanup:
         }
         free(new_delmaps);
     }
-    if (new_seg) {
-        if (st != VX_OK) vx_seg_mark_unlink(new_seg);
-        vx_owner_release(&new_seg->hdr);
-    }
+    vx_seg_bundle_release(&new_bundle, st != VX_OK);
     free(all_chunks);
     free(all_delmaps);
     vx_compact_plan_free(&plan);
+    return st;
+}
+
+vx_status_t vx_compactor_run_once(vx_compactor_t *c, bool *out_did_work) {
+    if (out_did_work) *out_did_work = false;
+    if (!c || !c->ops) return VX_ERR_INVALID;
+    if (c->has_run_mu) pthread_mutex_lock(&c->run_mu);
+    vx_status_t st = vx_compactor_run_once_impl(c, out_did_work);
+    if (c->has_run_mu) pthread_mutex_unlock(&c->run_mu);
     return st;
 }
 
@@ -279,13 +298,22 @@ vx_status_t vx_compactor_start(vx_compactor_t *c, const char *dir_path, const ch
     c->manifest_mu = manifest_mu;
 
     if (pthread_mutex_init(&c->mu, NULL) != 0) return VX_ERR_OOM;
-    if (pthread_cond_init(&c->wake_cv, NULL) != 0) {
+    if (pthread_mutex_init(&c->run_mu, NULL) != 0) {
         pthread_mutex_destroy(&c->mu);
+        return VX_ERR_OOM;
+    }
+    c->has_run_mu = true;
+    if (pthread_cond_init(&c->wake_cv, NULL) != 0) {
+        pthread_mutex_destroy(&c->run_mu);
+        pthread_mutex_destroy(&c->mu);
+        c->has_run_mu = false;
         return VX_ERR_OOM;
     }
     if (pthread_create(&c->thread, NULL, vx_compactor_main, c) != 0) {
         pthread_cond_destroy(&c->wake_cv);
+        pthread_mutex_destroy(&c->run_mu);
         pthread_mutex_destroy(&c->mu);
+        c->has_run_mu = false;
         return VX_ERR_OOM;
     }
     c->started = true;
@@ -309,6 +337,10 @@ void vx_compactor_stop(vx_compactor_t *c) {
 
     pthread_join(c->thread, NULL);
     pthread_cond_destroy(&c->wake_cv);
+    if (c->has_run_mu) {
+        pthread_mutex_destroy(&c->run_mu);
+        c->has_run_mu = false;
+    }
     pthread_mutex_destroy(&c->mu);
     c->started = false;
 }

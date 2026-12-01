@@ -5,50 +5,32 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include <dirent.h>
+#include "vx_platform_win32.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <pthread.h>
+#include <sys/file.h>
 #include <unistd.h>
+#endif
 #include "vx_manifest.h"
+#include "vx_wal.h"
+#include "vx_crc32.h"
 #include "vx_failpoint.h"
 
 _Static_assert(offsetof(vx_del_hdr_t, file_crc32) == 56, "vx_del_hdr_t crc offset mismatch");
 _Static_assert(offsetof(vx_man_hdr_t, file_crc32) == 56, "vx_man_hdr_t crc offset mismatch");
 
 /* ============================================================================
- * 1. CRC32, Alignment & Durable POSIX I/O Primitives
+ * 1. Alignment & Durable POSIX / Win32 I/O Primitives (CRC32 in vx_crc32.c)
  * ============================================================================ */
-static uint32_t       g_man_crc_tab[256];
-static pthread_once_t g_man_crc_once = PTHREAD_ONCE_INIT;
-
-static void vx_man_crc_init(void) {
-    for (uint32_t i = 0; i < 256u; ++i) {
-        uint32_t c = i;
-        for (uint32_t b = 0; b < 8u; ++b) {
-            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        }
-        g_man_crc_tab[i] = c;
-    }
-}
-
-static uint32_t vx_man_crc32(uint32_t crc, const void *buf, size_t len) {
-    pthread_once(&g_man_crc_once, vx_man_crc_init);
-    const uint8_t *p = (const uint8_t *)buf;
-    uint32_t       c = crc ^ 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; ++i) {
-        c = g_man_crc_tab[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
-    }
-    return c ^ 0xFFFFFFFFu;
-}
-
 static inline uint64_t vx_align8(uint64_t v) {
     return (v + 7ULL) & ~7ULL;
 }
@@ -106,11 +88,16 @@ static vx_status_t vx_read_all(int fd, void *buf, size_t len) {
 
 vx_status_t vx_fsync_dir(const char *dir_path) {
     if (!dir_path) return VX_ERR_INVALID;
+#if defined(_WIN32)
+    (void)dir_path;
+    return VX_OK;
+#else
     int dfd = open(dir_path, O_RDONLY | O_DIRECTORY);
     if (dfd < 0) return VX_ERR_IO;
     int rc = fsync(dfd);
     int c  = close(dfd);
     return (rc == 0 && c == 0) ? VX_OK : VX_ERR_IO;
+#endif
 }
 
 static vx_status_t vx_join_path(const char *dir, const char *name, char *out, size_t sz) {
@@ -190,17 +177,17 @@ vx_status_t vx_del_write(const char *dir_path, uint32_t table_id, uint64_t segme
     static const uint8_t  k_zero64[64]              = { 0 };
     static const uint64_t k_zero_bm[VX_BITMAP_WORDS] = { 0 };
 
-    uint32_t crc = vx_man_crc32(0u, &hdr, 56u);
-    if (nchunks > 0) crc = vx_man_crc32(crc, chunk_live, (size_t)nchunks * sizeof(uint32_t));
-    if (pad_bytes > 0) crc = vx_man_crc32(crc, k_zero64, pad_bytes);
+    uint32_t crc = vx_crc32_update(0u, &hdr, 56u);
+    if (nchunks > 0) crc = vx_crc32_update(crc, chunk_live, (size_t)nchunks * sizeof(uint32_t));
+    if (pad_bytes > 0) crc = vx_crc32_update(crc, k_zero64, pad_bytes);
     for (uint32_t k = 0; k < nchunks; ++k) {
         const uint64_t *bm = (chunk_delmaps && chunk_delmaps[k])
                                  ? chunk_delmaps[k]->bits : k_zero_bm;
-        crc = vx_man_crc32(crc, bm, sizeof(k_zero_bm));
+        crc = vx_crc32_update(crc, bm, sizeof(k_zero_bm));
     }
     hdr.file_crc32 = crc;
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = vx_open_bin(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { free(chunk_live); return VX_ERR_IO; }
 
     st = vx_write_all(fd, &hdr, sizeof(hdr));
@@ -219,29 +206,12 @@ vx_status_t vx_del_write(const char *dir_path, uint32_t table_id, uint64_t segme
     if (close(fd) != 0 && st == VX_OK) st = VX_ERR_IO;
 
     VX_FAILPOINT("del_pre_rename");
-    if (st == VX_OK && rename(tmp_path, final_path) != 0) st = VX_ERR_IO;
-    if (st != VX_OK) (void)unlink(tmp_path);
+    if (st == VX_OK && vx_rename_atomic(tmp_path, final_path) != 0) st = VX_ERR_IO;
+    if (st != VX_OK) (void)vx_unlink(tmp_path);
 
     free(chunk_live);
     if (st == VX_OK && out_live_rows) *out_live_rows = total_live;
     return st;
-}
-
-static void vx_delmap_destroy_fn(vx_owner_t *o) {
-    free(o);
-}
-
-static vx_delmap_t *vx_delmap_alloc_aligned(uint64_t generation, uint32_t nrows,
-                                            uint32_t live_count, const uint64_t *bits) {
-    vx_delmap_t *dm = NULL;
-    if (posix_memalign((void **)&dm, VX_ALIGN, sizeof(*dm)) != 0 || !dm) return NULL;
-    memset(dm, 0, sizeof(*dm));
-    vx_owner_init(&dm->hdr, VX_OWN_DELMAP, vx_delmap_destroy_fn);
-    dm->generation = generation;
-    dm->nrows      = nrows;
-    dm->live_count = live_count;
-    memcpy(dm->bits, bits, sizeof(dm->bits));
-    return dm;
 }
 
 vx_status_t vx_del_load(const char *dir_path, uint32_t expected_table_id,
@@ -255,11 +225,11 @@ vx_status_t vx_del_load(const char *dir_path, uint32_t expected_table_id,
     vx_status_t st = vx_del_format_path(dir_path, expected_seg_id, expected_gen, path, sizeof(path));
     if (st != VX_OK) return st;
 
-    int fd = open(path, O_RDONLY);
+    int fd = vx_open_bin(path, O_RDONLY, 0644);
     if (fd < 0) return VX_ERR_IO;
 
-    struct stat sb;
-    if (fstat(fd, &sb) != 0 || sb.st_size < (off_t)sizeof(vx_del_hdr_t)) {
+    vx_stat_t sb;
+    if (vx_fstat64(fd, &sb) != 0 || sb.st_size < (int64_t)sizeof(vx_del_hdr_t)) {
         close(fd);
         return VX_ERR_CORRUPT;
     }
@@ -291,9 +261,9 @@ vx_status_t vx_del_load(const char *dir_path, uint32_t expected_table_id,
         return VX_ERR_CORRUPT;
     }
 
-    uint32_t crc = vx_man_crc32(0u, buf, 56u);
+    uint32_t crc = vx_crc32_update(0u, buf, 56u);
     if (fsize > sizeof(vx_del_hdr_t)) {
-        crc = vx_man_crc32(crc, buf + sizeof(vx_del_hdr_t), (size_t)(fsize - sizeof(vx_del_hdr_t)));
+        crc = vx_crc32_update(crc, buf + sizeof(vx_del_hdr_t), (size_t)(fsize - sizeof(vx_del_hdr_t)));
     }
     if (crc != hdr->file_crc32) {
         free(buf);
@@ -334,7 +304,7 @@ vx_status_t vx_del_load(const char *dir_path, uint32_t expected_table_id,
 
         /* Sparse invariant: leave 100%-live chunks NULL for dense TableScan fast path */
         if (del_cnt > 0) {
-            arr[k] = vx_delmap_alloc_aligned(expected_gen, c_rows, live, bm);
+            arr[k] = vx_delmap_from_bits(expected_gen, c_rows, live, bm);
             if (!arr[k]) { st = VX_ERR_OOM; goto fail; }
         }
     }
@@ -477,9 +447,9 @@ vx_status_t vx_manifest_publish(const char *dir_path, vx_manifest_t *man) {
     }
 
     memcpy(buf, &hdr, sizeof(hdr));
-    uint32_t crc = vx_man_crc32(0u, buf, 56u);
+    uint32_t crc = vx_crc32_update(0u, buf, 56u);
     if (total > sizeof(vx_man_hdr_t)) {
-        crc = vx_man_crc32(crc, buf + sizeof(vx_man_hdr_t), (size_t)(total - sizeof(vx_man_hdr_t)));
+        crc = vx_crc32_update(crc, buf + sizeof(vx_man_hdr_t), (size_t)(total - sizeof(vx_man_hdr_t)));
     }
     hdr.file_crc32 = crc;
     memcpy(buf + 56u, &hdr.file_crc32, sizeof(hdr.file_crc32));
@@ -490,7 +460,7 @@ vx_status_t vx_manifest_publish(const char *dir_path, vx_manifest_t *man) {
     if (st == VX_OK) st = vx_join_path(dir_path, "MANIFEST", final_path, sizeof(final_path));
     if (st != VX_OK) { free(buf); return st; }
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = vx_open_bin(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { free(buf); return VX_ERR_IO; }
 
     st = vx_write_all(fd, buf, (size_t)total);
@@ -500,10 +470,10 @@ vx_status_t vx_manifest_publish(const char *dir_path, vx_manifest_t *man) {
     free(buf);
 
     VX_FAILPOINT("del_pre_rename");
-    if (st == VX_OK && rename(tmp_path, final_path) != 0) st = VX_ERR_IO;
+    if (st == VX_OK && vx_rename_atomic(tmp_path, final_path) != 0) st = VX_ERR_IO;
     if (st == VX_OK) st = vx_fsync_dir(dir_path);
     if (st != VX_OK) {
-        (void)unlink(tmp_path);
+        (void)vx_unlink(tmp_path);
         return st;
     }
 
@@ -543,20 +513,31 @@ vx_status_t vx_manifest_load(const char *dir_path, vx_manifest_t *out_man, bool 
     if (st == VX_OK) st = vx_join_path(dir_path, "app.wal.snap", v1_snap, sizeof(v1_snap));
     if (st != VX_OK) return st;
 
-    (void)unlink(tmp_path);
+    (void)vx_unlink(tmp_path);
 
-    int fd = open(path, O_RDONLY);
+    int fd = vx_open_bin(path, O_RDONLY, 0644);
     if (fd < 0) {
         if (errno != ENOENT) return VX_ERR_IO;
         /* Detect unmigrated V1 checkpoint cleanly instead of silently ignoring it */
-        struct stat v1_st;
+#if defined(_WIN32)
+        wchar_t   v1_stack[512];
+        wchar_t  *v1_w = NULL;
+        vx_stat_t v1_st;
+        if (vx_win32_utf8_to_wide(v1_snap, v1_stack, 512u, &v1_w) == 0) {
+            int s_rc = _wstat64(v1_w, &v1_st);
+            vx_win32_free_wide(v1_w, v1_stack);
+            if (s_rc == 0) return VX_ERR_SCHEMA;
+        }
+#else
+        vx_stat_t v1_st;
         if (stat(v1_snap, &v1_st) == 0) return VX_ERR_SCHEMA;
+#endif
         out_man->next_seg_id = 1ULL;
         return VX_OK;
     }
 
-    struct stat sb;
-    if (fstat(fd, &sb) != 0 || sb.st_size < (off_t)sizeof(vx_man_hdr_t)) {
+    vx_stat_t sb;
+    if (vx_fstat64(fd, &sb) != 0 || sb.st_size < (int64_t)sizeof(vx_man_hdr_t)) {
         close(fd);
         return VX_ERR_CORRUPT;
     }
@@ -577,9 +558,9 @@ vx_status_t vx_manifest_load(const char *dir_path, vx_manifest_t *out_man, bool 
         return VX_ERR_CORRUPT;
     }
 
-    uint32_t crc = vx_man_crc32(0u, buf, 56u);
+    uint32_t crc = vx_crc32_update(0u, buf, 56u);
     if (fsize > sizeof(vx_man_hdr_t)) {
-        crc = vx_man_crc32(crc, buf + sizeof(vx_man_hdr_t), fsize - sizeof(vx_man_hdr_t));
+        crc = vx_crc32_update(crc, buf + sizeof(vx_man_hdr_t), fsize - sizeof(vx_man_hdr_t));
     }
     if (crc != hdr->file_crc32) {
         free(buf);
@@ -686,7 +667,19 @@ fail:
 typedef struct vx_live_seg_ref {
     uint64_t segment_id;
     uint64_t del_gen;
+    uint32_t table_id; /* used for table-scoped .idx ownership checks */
 } vx_live_seg_ref_t;
+
+static bool vx_manifest_has_index(const vx_manifest_t *man, uint32_t table_id, uint32_t index_id) {
+    for (uint32_t t = 0; t < man->ntables; ++t) {
+        if (man->tables[t].table_id != table_id) continue;
+        for (uint32_t i = 0; i < man->tables[t].n_indexes; ++i) {
+            if (man->tables[t].indexes[i].index_id == index_id) return true;
+        }
+        return false;
+    }
+    return false;
+}
 
 static int vx_cmp_live_ref(const void *a, const void *b) {
     uint64_t sa = ((const vx_live_seg_ref_t *)a)->segment_id;
@@ -731,6 +724,7 @@ typedef enum vx_fname_kind {
 
 static vx_fname_kind_t vx_classify_filename(const char *name, uint64_t *out_seg_id,
                                             uint64_t *out_del_gen, uint64_t *out_idx_id) {
+    /* LOCK and wal_*.log / wal_*.log.tmp fall into VX_FN_OTHER (owned strictly by vx_wal.c) */
     if (strcmp(name, "MANIFEST.tmp") == 0) return VX_FN_TMP;
     if (strncmp(name, "seg_", 4u) != 0)    return VX_FN_OTHER;
 
@@ -784,6 +778,7 @@ vx_status_t vx_manifest_sweep_orphans(const char *dir_path, const vx_manifest_t 
         for (uint32_t i = 0; i < man->nsegments; ++i) {
             refs[i].segment_id = man->segments[i].segment_id;
             refs[i].del_gen    = man->segments[i].del_gen;
+            refs[i].table_id   = man->segments[i].table_id;
         }
         qsort(refs, man->nsegments, sizeof(*refs), vx_cmp_live_ref);
     }
@@ -807,29 +802,13 @@ vx_status_t vx_manifest_sweep_orphans(const char *dir_path, const vx_manifest_t 
             sweep = (r == NULL || r->del_gen == 0 || r->del_gen != gen);
         } else if (kind == VX_FN_IDX) {
             const vx_live_seg_ref_t *r = vx_find_live_ref(refs, man->nsegments, seg_id);
-            if (!r) {
-                sweep = true;
-            } else {
-                bool found_idx = false;
-                for (uint32_t t = 0; t < man->ntables; ++t) {
-                    for (uint32_t i = 0; i < man->tables[t].n_indexes; ++i) {
-                        if (man->tables[t].indexes[i].index_id == (uint32_t)idx_id) {
-                            found_idx = true;
-                            break;
-                        }
-                    }
-                    if (found_idx) break;
-                }
-                if (man->ntables > 0 && !found_idx) {
-                    sweep = true;
-                }
-            }
+            sweep = (r == NULL || !vx_manifest_has_index(man, r->table_id, (uint32_t)idx_id));
         }
 
         if (sweep) {
             char full[PATH_MAX];
             if (vx_join_path(dir_path, ent->d_name, full, sizeof(full)) == VX_OK) {
-                if (unlink(full) == 0) removed++;
+                if (vx_unlink(full) == 0) removed++;
             }
         }
     }
@@ -860,41 +839,31 @@ void vx_recovery_state_destroy(vx_recovery_state_t *rs) {
         free(rs->mounted);
     }
     vx_manifest_free(&rs->manifest);
-    if (rs->wal_fd >= 0) {
-        (void)flock(rs->wal_fd, LOCK_UN);
-        close(rs->wal_fd);
+    if (rs->wal) {
+        (void)vx_wal_mgr_close(rs->wal);
     }
     memset(rs, 0, sizeof(*rs));
-    rs->wal_fd = -1;
 }
 
-vx_status_t vx_recover_open(const char *dir_path, vx_wal_next_fn wal_next, void *wal_ctx,
+vx_status_t vx_recover_open(const char *dir_path,
                             vx_wal_apply_fn wal_apply, void *apply_ctx,
                             vx_recovery_state_t *out_state) {
     if (!dir_path || !out_state) return VX_ERR_INVALID;
     memset(out_state, 0, sizeof(*out_state));
-    out_state->wal_fd = -1;
 
-    /* Step 1: Open app.wal and acquire exclusive non-blocking OS flock */
-    char wal_path[PATH_MAX];
-    vx_status_t st = vx_join_path(dir_path, "app.wal", wal_path, sizeof(wal_path));
-    if (st != VX_OK) return st;
+    int lock_fd = -1;
 
-    int wal_fd = open(wal_path, O_RDWR | O_CREAT, 0644);
-    if (wal_fd < 0) return VX_ERR_IO;
-    if (flock(wal_fd, LOCK_EX | LOCK_NB) != 0) {
-        close(wal_fd);
-        return VX_ERR_IO; /* database already locked by another process */
-    }
-    out_state->wal_fd = wal_fd;
+    /* Step 0: Acquire <dir>/LOCK BEFORE touching MANIFEST.tmp or sweeping orphans */
+    vx_status_t st = vx_wal_mgr_acquire_lock(dir_path, &lock_fd);
+    if (st != VX_OK) goto fail;
 
-    /* Step 2: Load and validate MANIFEST */
+    /* Step 1: Load and validate MANIFEST */
     bool existed = false;
     st = vx_manifest_load(dir_path, &out_state->manifest, &existed);
     if (st != VX_OK) goto fail;
     out_state->max_lsn = out_state->manifest.checkpoint_lsn;
 
-    /* Step 3: Mount active .vx segments & versioned .del sidecars BEFORE sweeping orphans */
+    /* Step 2: Mount active .vx segments & versioned .del sidecars BEFORE sweeping orphans */
     const uint32_t nseg = out_state->manifest.nsegments;
     if (nseg > 0) {
         out_state->mounted = (vx_mounted_seg_t *)calloc(nseg, sizeof(*out_state->mounted));
@@ -938,51 +907,32 @@ vx_status_t vx_recover_open(const char *dir_path, vx_wal_next_fn wal_next, void 
         }
     }
 
-    /* Step 4: Sweep unreferenced .tmp, retired .vx, and superseded .del files */
+    /* Step 3: Sweep unreferenced .tmp, retired .vx, and superseded .del files */
     st = vx_manifest_sweep_orphans(dir_path, &out_state->manifest, &out_state->orphans_swept);
     if (st != VX_OK) goto fail;
 
-    /* Step 5: Incremental WAL Replay (skip lsn <= checkpoint_lsn; auto-heal torn tail) */
-    uint64_t wal_off = 0;
-    if (wal_next) {
-        for (;;) {
-            vx_wal_frame_t frame;
-            memset(&frame, 0, sizeof(frame));
-            uint64_t frame_start = wal_off;
-            bool     eof         = false;
+    /* Step 4: Transfer <dir>/LOCK to vx_wal.c, replay WAL > checkpoint_lsn & prune */
+    vx_wal_recover_stats_t wstats;
+    st = vx_wal_mgr_open_and_recover_locked(dir_path, lock_fd,
+                                            out_state->manifest.checkpoint_lsn,
+                                            VX_WAL_DEFAULT_MAX_BYTES, true,
+                                            wal_apply, apply_ctx,
+                                            &out_state->wal, &wstats);
+    if (st != VX_OK) goto fail;
+    lock_fd = -1; /* Ownership transferred to out_state->wal */
 
-            vx_status_t wr = wal_next(wal_ctx, wal_fd, &wal_off, &frame, &eof);
-            if (wr == VX_ERR_CORRUPT) {
-                /* Torn-write auto-healing: truncate cleanly to last valid CRC32 boundary */
-                if (ftruncate(wal_fd, (off_t)frame_start) != 0 || vx_fdatasync_m(wal_fd) != 0) {
-                    st = VX_ERR_IO;
-                    goto fail;
-                }
-                wal_off                    = frame_start;
-                out_state->wal_healed_tail = true;
-                break;
-            }
-            if (wr != VX_OK) { st = wr; goto fail; }
-            if (eof) break;
-
-            if (frame.lsn <= out_state->manifest.checkpoint_lsn) {
-                out_state->wal_skipped++;
-                continue;
-            }
-            if (wal_apply) {
-                st = wal_apply(apply_ctx, &frame);
-                if (st != VX_OK) goto fail;
-            }
-            out_state->wal_replayed++;
-            if (frame.lsn > out_state->max_lsn) out_state->max_lsn = frame.lsn;
-        }
+    out_state->wal_skipped          = wstats.frames_skipped;
+    out_state->wal_replayed         = wstats.frames_replayed;
+    out_state->wal_segments_scanned = wstats.segments_scanned;
+    out_state->wal_segments_pruned  = wstats.segments_pruned;
+    out_state->wal_healed_tail      = wstats.healed_tail;
+    if (wstats.max_lsn > out_state->max_lsn) {
+        out_state->max_lsn = wstats.max_lsn;
     }
-
-    out_state->wal_valid_len = wal_off;
-    if (lseek(wal_fd, (off_t)wal_off, SEEK_SET) < 0) { st = VX_ERR_IO; goto fail; }
     return VX_OK;
 
 fail:
     vx_recovery_state_destroy(out_state);
+    vx_wal_mgr_release_lock(lock_fd);
     return st;
 }

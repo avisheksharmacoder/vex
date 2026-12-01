@@ -1,4 +1,5 @@
 #pragma once
+#include "vx_platform_win32.h"
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -50,6 +51,10 @@ static inline int vx_posix_memalign(void **memptr, size_t alignment, size_t size
     if (vx_oom_should_fail()) return ENOMEM;
     return posix_memalign(memptr, alignment, size);
 }
+static inline int vx_oom_aligned_alloc_posix(void **out, size_t align, size_t sz) {
+    if (vx_oom_should_fail()) return ENOMEM;
+    return vx_aligned_alloc_posix(out, align, sz);
+}
 static inline void *vx_aligned_alloc64(size_t sz) {
     if (vx_oom_should_fail()) return NULL;
     void *p = NULL;
@@ -57,16 +62,18 @@ static inline void *vx_aligned_alloc64(size_t sz) {
 }
 static inline void vx_free(void *p) { free(p); }
 
-#define malloc(sz) vx_malloc(sz)
-#define calloc(n, sz) vx_calloc(n, sz)
-#define realloc(p, sz) vx_realloc(p, sz)
-#define posix_memalign(p, a, s) vx_posix_memalign((p), (a), (s))
+#define malloc(sz)                      vx_malloc(sz)
+#define calloc(n, sz)                   vx_calloc(n, sz)
+#define realloc(p, sz)                  vx_realloc(p, sz)
+#define posix_memalign(p, a, s)         vx_posix_memalign((p), (a), (s))
+#define vx_aligned_alloc_posix(p, a, s) vx_oom_aligned_alloc_posix((p), (a), (s))
 
 #else
 #define vx_oom_arm(k)     ((void)(k))
 #define vx_oom_disarm()   ((void)0)
 #define vx_oom_pause()    ((void)0)
 #define vx_oom_resume()   ((void)0)
+static inline bool  vx_oom_should_fail(void)       { return false; }
 static inline void *vx_malloc(size_t sz)           { return malloc(sz); }
 static inline void *vx_calloc(size_t n, size_t sz) { return calloc(n, sz); }
 static inline void *vx_realloc(void *p, size_t sz) { return realloc(p, sz); }

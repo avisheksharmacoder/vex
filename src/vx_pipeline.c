@@ -273,8 +273,8 @@ vx_status_t vx_pipeline_execute(const vx_pipeline_t *pipe, vx_pool_t *pool,
     if (st != VX_OK) goto fail_init;
     sink_ready = true;
 
-    /* Trylock parallel dispatch; fall back to inline caller execution if pool is contended */
-    if (!pool || !vx_pool_try_run(pool, vx_pipeline_worker, &job)) {
+    /* Trylock parallel dispatch; enforce strict single-worker serial run when max_workers == 1 */
+    if (pipe->max_workers == 1u || !pool || !vx_pool_try_run(pool, vx_pipeline_worker, &job)) {
         vx_pipeline_worker(&job, 0u, 1u);
     }
 

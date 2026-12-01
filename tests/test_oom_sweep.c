@@ -24,7 +24,7 @@
 #include "vx_op_filter.h"
 #include "vx_op_project.h"
 #include "vx_hash_join.h"
-#include "vx_sink_hash_agg.h"
+#include "vx_hash_agg.h"
 #include "vx_sort.h"
 #include "vx_seg_fmt.h"
 #include "vx_seg.h"
@@ -111,6 +111,32 @@ static vx_status_t oom_chained_arena_and_strpool(void *ctx) {
     }
 
     vx_strpool_destroy(&pool);
+
+    /* COW delmap allocation & clone-and-set under OOM */
+    vx_delmap_t *dm0 = vx_delmap_create(128);
+    if (!dm0) {
+        vx_owner_release(&arena->hdr);
+        return VX_ERR_OOM;
+    }
+    vx_delmap_t *dm1 = vx_delmap_clone_and_set(dm0, 7);
+    if (!dm1) {
+        vx_owner_release(&dm0->hdr);
+        vx_owner_release(&arena->hdr);
+        return VX_ERR_OOM;
+    }
+    vx_delmap_t *dm2 = vx_delmap_from_bits(dm1->generation, dm1->nrows, dm1->live_count, dm1->bits);
+    if (!dm2) {
+        vx_owner_release(&dm1->hdr);
+        vx_owner_release(&dm0->hdr);
+        vx_owner_release(&arena->hdr);
+        return VX_ERR_OOM;
+    }
+    uint32_t live_sel[128];
+    assert(vx_delmap_live_sel(dm2, 128, live_sel) == 127u);
+    vx_owner_release(&dm2->hdr);
+    vx_owner_release(&dm1->hdr);
+    vx_owner_release(&dm0->hdr);
+
     vx_owner_release(&arena->hdr);
     return VX_OK;
 }
@@ -384,36 +410,115 @@ static vx_status_t oom_hash_agg_and_topk_and_ext_sort(void *ctx) {
         return VX_ERR_OOM;
     }
 
-    /* 2. Hash Agg sink */
-    vx_agg_spec_t aggs[1] = { { .kind = VX_AGG_COUNT_STAR, .type = VX_TYPE_I64, .batch_col_idx = 0, .table_col_idx = 0 } };
-    vx_hash_agg_cfg_t agg_cfg = {
-        .keys = NULL,
-        .nkeys = 0,
-        .aggs = aggs,
-        .naggs = 1
+    /* 2. Grouped HashAgg sink (with string keys) + HashAggScan OOM sweep */
+    static int64_t h_vals[4] = { 10, 20, 10, 30 };
+    static vx_strview_t h_keys[4];
+    const char *long_hkey = "oom_sweep_out_of_line_hash_agg_key_payload";
+    vx_strpool_t h_pool;
+    st = vx_strpool_init(&h_pool, 2u);
+    if (st != VX_OK) {
+        vx_owner_release(&scratch->hdr);
+        return VX_ERR_OOM;
+    }
+    h_keys[0] = vx_strview_inline((const uint8_t *)"alpha", 5);
+    h_keys[1] = vx_strview_inline((const uint8_t *)"beta", 4);
+    h_keys[2] = h_keys[0];
+    st = vx_strpool_append(&h_pool, (const uint8_t *)long_hkey, (int32_t)strlen(long_hkey), &h_keys[3]);
+    if (st != VX_OK) {
+        vx_strpool_destroy(&h_pool);
+        vx_owner_release(&scratch->hdr);
+        return VX_ERR_OOM;
+    }
+
+    vx_vec_t hcols[2] = {
+        { .type = VX_TYPE_STR, .kind = VX_VEC_FLAT, .phys_len = 4u, .data = h_keys, .strpool = &h_pool },
+        { .type = VX_TYPE_I64, .kind = VX_VEC_FLAT, .phys_len = 4u, .data = h_vals }
+    };
+    vx_batch_t hbatch = { .cols = hcols, .ncols = 2u, .sel = { .count = 4u, .is_identity = true } };
+
+    static const uint32_t  kcols[1]  = { 0u };
+    static const vx_type_t ktypes[1] = { VX_TYPE_STR };
+    vx_agg_spec_t aggs[2] = {
+        { .kind = VX_AGG_COUNT_STAR, .in_type = VX_TYPE_I64, .out_type = VX_TYPE_I64, .batch_col_idx = 1u, .table_col_idx = 1u },
+        { .kind = VX_AGG_AVG,        .in_type = VX_TYPE_I64, .out_type = VX_TYPE_F64, .batch_col_idx = 1u, .table_col_idx = 1u }
+    };
+    vx_hagg_cfg_t agg_cfg = {
+        .key_batch_cols = kcols,
+        .key_table_cols = kcols,
+        .key_types      = ktypes,
+        .n_keys         = 1u,
+        .aggs           = aggs,
+        .n_aggs         = 2u,
+        .spill_dir      = "/tmp"
     };
     vx_sink_t sink_agg = { .vtbl = &VX_SINK_HASH_AGG, .plan_cfg = &agg_cfg };
     void *agg_g = NULL, *agg_l = NULL;
     st = sink_agg.vtbl->init_global(&sink_agg, &exec_ctx, &agg_g);
     if (st != VX_OK) {
+        vx_strpool_destroy(&h_pool);
         vx_owner_release(&scratch->hdr);
         return VX_ERR_OOM;
     }
     st = sink_agg.vtbl->init_local(&sink_agg, &exec_ctx, agg_g, &agg_l);
     if (st != VX_OK) {
         sink_agg.vtbl->destroy_global(agg_g);
+        vx_strpool_destroy(&h_pool);
+        vx_owner_release(&scratch->hdr);
+        return VX_ERR_OOM;
+    }
+    if (sink_agg.vtbl->sink(&sink_agg, &exec_ctx, agg_g, agg_l, &hbatch) < 0) {
+        sink_agg.vtbl->destroy_local(agg_l);
+        sink_agg.vtbl->destroy_global(agg_g);
+        vx_strpool_destroy(&h_pool);
         vx_owner_release(&scratch->hdr);
         return VX_ERR_OOM;
     }
     st = sink_agg.vtbl->combine(&sink_agg, &exec_ctx, agg_g, agg_l);
     sink_agg.vtbl->destroy_local(agg_l);
+    vx_strpool_destroy(&h_pool);
     if (st != VX_OK) {
         sink_agg.vtbl->destroy_global(agg_g);
         vx_owner_release(&scratch->hdr);
         return VX_ERR_OOM;
     }
     st = sink_agg.vtbl->finalize(&sink_agg, &exec_ctx, agg_g);
+    if (st != VX_OK) {
+        sink_agg.vtbl->destroy_global(agg_g);
+        vx_owner_release(&scratch->hdr);
+        return VX_ERR_OOM;
+    }
+
+    vx_hagg_table_t *ht = vx_hagg_sink_take(agg_g);
     sink_agg.vtbl->destroy_global(agg_g);
+    if (!ht) {
+        vx_owner_release(&scratch->hdr);
+        return VX_ERR_OOM;
+    }
+
+    vx_type_t           scan_types[3] = { VX_TYPE_STR, VX_TYPE_I64, VX_TYPE_F64 };
+    vx_hagg_scan_cfg_t  scfg          = { .table = ht };
+    vx_source_t         hsrc          = {
+        .vtbl = &VX_SOURCE_HASH_AGG_SCAN, .out_types = scan_types, .out_ncols = 3u, .plan_cfg = &scfg
+    };
+    void *scan_g = NULL, *scan_l = NULL;
+    st = hsrc.vtbl->init_global(&hsrc, &exec_ctx, &scan_g);
+    if (st == VX_OK) st = hsrc.vtbl->init_local(&hsrc, &exec_ctx, scan_g, &scan_l);
+    vx_batch_t out_b;
+    if (st == VX_OK) st = vx_batch_init(&out_b, 3u, scan_types);
+    else memset(&out_b, 0, sizeof(out_b));
+
+    if (st == VX_OK) {
+        for (;;) {
+            vx_op_res_t sr = hsrc.vtbl->next_batch(&hsrc, &exec_ctx, scan_g, scan_l, &out_b);
+            if (sr == VX_OP_FINISHED) break;
+            if (sr < 0) { st = VX_ERR_OOM; break; }
+            vx_batch_reset(&out_b);
+        }
+    }
+    vx_batch_destroy(&out_b);
+    if (scan_l) hsrc.vtbl->destroy_local(scan_l);
+    if (scan_g) hsrc.vtbl->destroy_global(scan_g);
+    vx_owner_release(&ht->hdr);
     vx_owner_release(&scratch->hdr);
     return (st == VX_OK) ? VX_OK : VX_ERR_OOM;
 }
@@ -572,7 +677,7 @@ static vx_status_t oom_tx_stage_and_commit(void *ctx) {
     };
 
     vx_tx_t *tx = NULL;
-    vx_status_t st = vx_tx_begin(&tc, &ops, &tc.mu, -1, false, 777, &tx);
+    vx_status_t st = vx_tx_begin(&tc, &ops, &tc.mu, NULL, 777, &tx);
     if (st != VX_OK) {
         vx_owner_release(tc.pub_cat);
         pthread_mutex_destroy(&tc.mu);

@@ -13,7 +13,9 @@ typedef enum vx_owner_kind : uint32_t {
     VX_OWN_CATALOG = 6,
     VX_OWN_RESULT  = 7,
     VX_OWN_JOIN_HT = 8,
-    VX_OWN_INDEX   = 9
+    VX_OWN_INDEX   = 9,
+    VX_OWN_AGG_HT  = 10,
+    VX_OWN_TABLE   = 11
 } vx_owner_kind_t;
 
 typedef struct vx_owner vx_owner_t;

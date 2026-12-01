@@ -16,7 +16,7 @@ Do **NOT** under any circumstances:
 3. **Use multi-gigabyte "in-memory baseline" budgets** (e.g., `work_mem = 2 GB`) in spill-equivalence tests.
 4. **Gate PRs, milestones, or release checks** on multi-gigabyte cold-start, join, sort, or ingestion benchmarks.
 
-Any historical mentions of `2 GB`, `10 GB`, `20 GB`, `50M rows`, or multi-hour soaks in older design notes (such as [docs/v2/1-docs](file:///home/avisheks/Documents/dibs/vex/docs/v2/1-docs), [docs/v2/19](file:///home/avisheks/Documents/dibs/vex/docs/v2/19), [docs/v2-engine/README.md](file:///home/avisheks/Documents/dibs/vex/docs/v2-engine/README.md), or `docs/v3/*`) are **strictly superseded by this policy** and must **NOT** be implemented or executed.
+Any historical mentions of `2 GB`, `10 GB`, `20 GB`, `50M rows`, or multi-hour soaks in older design notes (such as [docs/v2/1-docs](v2/1-docs), `docs/v2/19`, [docs/v2-engine/README.md](v2-engine/README.md), or `docs/v3/*`) are **strictly superseded by this policy** and must **NOT** be implemented or executed.
 
 ---
 

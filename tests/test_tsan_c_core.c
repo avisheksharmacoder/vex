@@ -23,6 +23,7 @@
 #include "vx_owner.h"
 #include "vx_tx.h"
 #include "vx_types.h"
+#include "vx_wal.h"
 
 #define NUM_ACCOUNTS 16
 #define INITIAL_BALANCE 10000
@@ -66,7 +67,7 @@ typedef struct tsan_db {
     vx_owner_t     *published_cat;
     uint64_t        commit_seq;
     _Atomic size_t  hot_bytes;
-    int             wal_fd;
+    vx_wal_mgr_t   *wal;
 } tsan_db_t;
 
 typedef struct tsan_tx_transfer {
@@ -167,11 +168,18 @@ static uint64_t tsan_bg_alloc_seg_id(void *db_ctx) {
     return atomic_fetch_add_explicit(&next_id, 1, memory_order_relaxed);
 }
 
-static vx_status_t tsan_bg_snapshot_flush(void *db_ctx, vx_flush_batch_t *out_batch) {
-    (void)db_ctx;
+static vx_status_t tsan_bg_snapshot_flush(void *db_ctx, bool force_all, vx_flush_batch_t *out_batch) {
+    (void)force_all;
+    tsan_db_t *db = (tsan_db_t *)db_ctx;
     memset(out_batch, 0, sizeof(*out_batch));
+    pthread_mutex_lock(&db->write_mu);
     out_batch->flush_lsn = atomic_load_explicit(&g_last_lsn, memory_order_relaxed);
-    return VX_OK;
+    vx_status_t st = VX_OK;
+    if (db->wal) {
+        st = vx_wal_mgr_rotate_for_checkpoint(db->wal, out_batch->flush_lsn);
+    }
+    pthread_mutex_unlock(&db->write_mu);
+    return st;
 }
 
 static vx_status_t tsan_bg_commit_flush_manifest(void *db_ctx, const vx_flush_batch_t *batch,
@@ -181,10 +189,10 @@ static vx_status_t tsan_bg_commit_flush_manifest(void *db_ctx, const vx_flush_ba
 }
 
 static vx_status_t tsan_bg_swap_flush_catalog(void *db_ctx, const vx_flush_batch_t *batch,
-                                              vx_seg_t *const *new_segs, uint32_t n_new_segs,
+                                              const vx_seg_bundle_t *new_bundles, uint32_t n_new_segs,
                                               size_t *out_freed_hot_bytes) {
     tsan_db_t *db = (tsan_db_t *)db_ctx;
-    (void)batch; (void)new_segs; (void)n_new_segs;
+    (void)batch; (void)new_bundles; (void)n_new_segs;
     pthread_mutex_lock(&db->cat_mu);
     tsan_cat_t *old_pub = (tsan_cat_t *)db->published_cat;
     tsan_cat_t *flushed = tsan_cat_clone(old_pub, old_pub->version);
@@ -198,16 +206,7 @@ static vx_status_t tsan_bg_swap_flush_catalog(void *db_ctx, const vx_flush_batch
 
 static vx_status_t tsan_bg_truncate_wal(void *db_ctx, uint64_t checkpoint_lsn) {
     tsan_db_t *db = (tsan_db_t *)db_ctx;
-    (void)checkpoint_lsn;
-    pthread_mutex_lock(&db->write_mu);
-    if (db->wal_fd >= 0) {
-        int trc = ftruncate(db->wal_fd, 0);
-        (void)trc;
-        off_t sk = lseek(db->wal_fd, 0, SEEK_SET);
-        (void)sk;
-    }
-    pthread_mutex_unlock(&db->write_mu);
-    return VX_OK;
+    return db->wal ? vx_wal_mgr_prune(db->wal, checkpoint_lsn, NULL) : VX_OK;
 }
 
 static vx_status_t tsan_bg_plan_compaction(void *db_ctx, vx_compact_plan_t *out_plan, bool *out_found) {
@@ -224,9 +223,10 @@ static vx_status_t tsan_bg_commit_compact_manifest(void *db_ctx, const vx_compac
 }
 
 static vx_status_t tsan_bg_swap_compact_catalog(void *db_ctx, const vx_compact_plan_t *plan,
-                                                vx_seg_t *new_seg, const vx_man_seg_t *new_meta,
+                                                const vx_seg_bundle_t *new_bundle,
+                                                const vx_man_seg_t *new_meta,
                                                 vx_delmap_t **new_delmaps, uint64_t *out_caught_up_lsn) {
-    (void)db_ctx; (void)plan; (void)new_seg; (void)new_meta; (void)new_delmaps;
+    (void)db_ctx; (void)plan; (void)new_bundle; (void)new_meta; (void)new_delmaps;
     if (out_caught_up_lsn) *out_caught_up_lsn = atomic_load_explicit(&g_last_lsn, memory_order_relaxed);
     return VX_OK;
 }
@@ -294,7 +294,7 @@ static void *writer_worker(void *arg) {
         tsan_tx_transfer_t xfer = { .from_acct = a, .to_acct = b, .amount = amt };
 
         vx_tx_t *tx = NULL;
-        vx_status_t st = vx_tx_begin(db, &g_tsan_tx_ops, &db->write_mu, db->wal_fd, false, 777, &tx);
+        vx_status_t st = vx_tx_begin(db, &g_tsan_tx_ops, &db->write_mu, db->wal, 777, &tx);
         assert(st == VX_OK && tx);
 
         st = vx_tx_stage_op(tx, VX_WAL_OP_PUT_ROW, (const uint8_t *)&xfer, sizeof(xfer));
@@ -321,20 +321,20 @@ static void *writer_worker(void *arg) {
 int main(void) {
     printf("=== Starting Pure-C TSan Multi-Threaded Core Torture Test ===\n");
     const char *test_dir = "/tmp/test_v2_tsan_c_core";
-    (void)mkdir(test_dir, 0755);
+    char rm_cmd[256];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s && mkdir -p %s", test_dir, test_dir);
+    assert(system(rm_cmd) == 0);
 
-    char wal_path[256];
-    snprintf(wal_path, sizeof(wal_path), "%s/wal.wal", test_dir);
-    unlink(wal_path);
-    int wal_fd = open(wal_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    assert(wal_fd >= 0);
+    vx_wal_mgr_t *wal = NULL;
+    assert(vx_wal_mgr_open_and_recover(test_dir, 0ULL, 64ULL * 1024ULL, false,
+                                       NULL, NULL, &wal, NULL) == VX_OK);
 
     tsan_db_t db;
     memset(&db, 0, sizeof(db));
     pthread_mutex_init(&db.write_mu, NULL);
     pthread_mutex_init(&db.manifest_mu, NULL);
     pthread_mutex_init(&db.cat_mu, NULL);
-    db.wal_fd = wal_fd;
+    db.wal = wal;
     db.commit_seq = 1;
     atomic_init(&db.hot_bytes, 0);
 
@@ -430,8 +430,8 @@ int main(void) {
     pthread_mutex_unlock(&db.cat_mu);
     if (final_cat) vx_owner_release(final_cat);
 
-    close(wal_fd);
-    unlink(wal_path);
+    assert(vx_wal_mgr_close(db.wal) == VX_OK);
+    db.wal = NULL;
     pthread_mutex_destroy(&db.write_mu);
     pthread_mutex_destroy(&db.manifest_mu);
     pthread_mutex_destroy(&db.cat_mu);

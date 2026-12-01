@@ -36,9 +36,8 @@ from typing import Any, Callable
 
 # Allow running directly from repo root without installing Vex wheel
 ROOT = Path(__file__).resolve().parent.parent
-PY_DIR = ROOT / "python"
-if str(PY_DIR) not in sys.path:
-    sys.path.insert(0, str(PY_DIR))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import vex
 from surrealdb import RecordID, Surreal
@@ -185,7 +184,7 @@ def build_datasets(
 
 
 def open_vex(path: str | None, workers: int, chunk_rows: int) -> vex.Database:
-    db = vex.open(path, workers=workers, chunk_rows=chunk_rows, fsync=(path is not None))
+    db = vex.open(path, workers=workers, chunk_rows=chunk_rows, wal_sync=(path is not None))
     db.q("table users { id: u64 key, country: str, tier: i64 }", sync=True)
     db.q(
         "table orders { id: u64 key, user_id: u64 -> users.id, bucket: i64, amount: f64, paid: bool }",
@@ -294,7 +293,7 @@ def run_suite(args: argparse.Namespace, mode: str) -> tuple[str, list[BenchRow]]
     results: list[BenchRow] = []
 
     with tempfile.TemporaryDirectory(prefix="vex_surreal_bench_") as tmpdir:
-        vex_path = None if mode == "memory" else str(Path(tmpdir) / "bench.wal")
+        vex_path = None if mode == "memory" else str(Path(tmpdir) / "vex_db")
         if args.surreal_url:
             surreal_url = args.surreal_url
         elif mode == "memory":
@@ -312,11 +311,11 @@ def run_suite(args: argparse.Namespace, mode: str) -> tuple[str, list[BenchRow]]
             # ------------------------------------------------------------------
             gc.collect()
             t0 = time.perf_counter()
-            for u in data["vex_users"]:
-                vdb.put("users", u, sync=False)
-            for o in data["vex_orders"]:
-                vdb.put("orders", o, sync=False)
-            vdb.flush()
+            with vdb.tx() as tx:
+                for u in data["vex_users"]:
+                    tx.put("users", u)
+                for o in data["vex_orders"]:
+                    tx.put("orders", o)
             vex_ins_ms = (time.perf_counter() - t0) * 1000.0
 
             gc.collect()

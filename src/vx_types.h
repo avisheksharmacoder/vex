@@ -1,4 +1,5 @@
 #pragma once
+#include "vx_platform_win32.h"
 #include <stdatomic.h>
 #include <stdalign.h>
 #include <stdbool.h>
@@ -57,4 +58,19 @@ typedef struct vx_zone {
     uint8_t  has_bounds; /* 0 if all rows in chunk/segment are null */
     uint8_t  _pad[3];
 } vx_zone_t;
+
+typedef struct vx_val {
+    vx_type_t type;
+    bool      is_null;
+    union {
+        int64_t  i64;
+        uint64_t u64;
+        double   f64;
+        bool     b;
+        struct {
+            const char *ptr;
+            int32_t     len;
+        } str;
+    } v;
+} vx_val_t;
 

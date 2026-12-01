@@ -3,16 +3,19 @@
 This document records the reproducible small-scale head-to-head benchmark between **Vex** (active V1 C11 columnar engine) and **SurrealDB Embedded** (`surrealdb` `3.0.0` / `surrealdb-embedded` `3.0.0`, reporting `surrealdb-4.0.0`), alongside the architectural nuances developers should understand when interpreting these numbers.
 
 > [!NOTE]
-> All benchmark scales strictly obey [docs/testing_policy.md](file:///home/avisheks/Documents/dibs/vex/docs/testing_policy.md): datasets remain well under the `50 MB` and `<= 100,000` row ceiling.
+> **Historical Pre-V2 Baseline:** These numbers were measured against the **V1 `vex._vex`** engine prior to V2 integration (`-DVEX_V2_ENGINE=1`). Tables are preserved unmodified; see Section 3 notes and [aidocs/current_status.md](../../aidocs/current_status.md) for current V2 status.
+
+> [!NOTE]
+> All benchmark scales strictly obey [docs/testing_policy.md](../testing_policy.md): datasets remain well under the `50 MB` and `<= 100,000` row ceiling.
 
 ---
 
 ## 1. Environment & Methodology
 
-* **Benchmark Script:** [bench/bench_vs_surrealdb.py](file:///home/avisheks/Documents/dibs/vex/bench/bench_vs_surrealdb.py)
+* **Benchmark Script:** [benchmarks/bench_vs_surrealdb.py](../../benchmarks/bench_vs_surrealdb.py)
 * **Command Executed:**
   ```bash
-  PYTHONPATH=python python3 bench/bench_vs_surrealdb.py --mode both --rows 10000 --pk-lookups 500 --pk-updates 200 --iters 5
+  PYTHONPATH=. python3 benchmarks/bench_vs_surrealdb.py --mode both --rows 10000 --pk-lookups 500 --pk-updates 200 --iters 5
   ```
 * **Dataset:** `10,000` orders (`id`, `user_id`, `bucket`, `amount`, `paid`) + `2,000` users (`id`, `country`, `tier`) = `12,000` total rows.
 * **Host & Runtime:** `x86_64` (8 logical CPUs, Intel Core i5-10210U @ 1.60 GHz), Python `3.14.7`, Vex SIMD backend `avx2`, `workers=4`, `chunk_rows=4096`, `iters=5` (median ms after 1 warmup pass).
@@ -60,9 +63,9 @@ This document records the reproducible small-scale head-to-head benchmark betwee
 
 ### 3.1 Disk `fsync=True` vs Vex's `fsync=False` Default (Why #11 Took 10.58 s)
 
-* **Vex's default is `fsync=False`:** Both `vx_db_default_cfg()` ([src/vx_db.c](file:///home/avisheks/Documents/dibs/vex/src/vx_db.c#L1077-L1086)) and `vex.open()` ([python/vex_py.c](file:///home/avisheks/Documents/dibs/vex/python/vex_py.c#L1590-L1633)) default to OS page-cache WAL durability (`fsync=False`).
-* **Benchmark #11 hit 200 synchronous `fdatasync()` barriers:** [open_vex()](file:///home/avisheks/Documents/dibs/vex/bench/bench_vs_surrealdb.py#L168-L176) explicitly set `fsync=True` in `--mode disk`. Each `vdb.q("orders[$k] = { amount: $v }")` statement runs synchronously through `vx_db_wal_log()` $\to$ `vx_wal_append_batch(..., fsync_now=True)` ([src/vx_wal.c](file:///home/avisheks/Documents/dibs/vex/src/vx_wal.c#L407-L409)), issuing one hardware `fdatasync(fd)` per single-row update (~52.9 ms average per flush on the test host, totaling `10,575.78 ms` for 200 updates).
-* **Micro-batching vs single-statement WAL writes:** In Benchmark #1 (`895.12 ms` for 12,000 rows), `db.put(..., sync=False)` + `db.flush()` pushed rows through the per-thread SPSC write mesh ([src/vx_wmesh.c](file:///home/avisheks/Documents/dibs/vex/src/vx_wmesh.c)), coalescing up to `1,024` operations per commit batch so `12,000` inserts only paid ~12 `fdatasync()` flushes.
+* **Vex's default is `fsync=False`:** Both `vx_db_default_cfg()` ([src/vx_db.c](../../src/vx_db.c#L1077-L1086)) and `vex.open()` ([python/vex_py.c](../../python/vex_py.c#L1590-L1633)) default to OS page-cache WAL durability (`fsync=False`).
+* **Benchmark #11 hit 200 synchronous `fdatasync()` barriers:** [open_vex()](../../benchmarks/bench_vs_surrealdb.py#L186-L193) explicitly set `fsync=True` in `--mode disk`. Each `vdb.q("orders[$k] = { amount: $v }")` statement runs synchronously through `vx_db_wal_log()` $\to$ `vx_wal_append_batch(..., fsync_now=True)` ([src/vx_wal.c](../../src/vx_wal.c#L407-L409)), issuing one hardware `fdatasync(fd)` per single-row update (~52.9 ms average per flush on the test host, totaling `10,575.78 ms` for 200 updates).
+* **Micro-batching vs single-statement WAL writes:** In Benchmark #1 (`895.12 ms` for 12,000 rows), `db.put(..., sync=False)` + `db.flush()` pushed rows through the per-thread SPSC write mesh ([src/vx_wmesh.c](../../src/vx_wmesh.c)), coalescing up to `1,024` operations per commit batch so `12,000` inserts only paid ~12 `fdatasync()` flushes.
 * **SurrealKV default:** Embedded `surrealkv://` completed 200 sequential `UPDATE` calls in `61.33 ms` (~0.31 ms/op), which is faster than physical `fdatasync()` round-trips on consumer NVMe storage—meaning embedded `surrealkv://` is not blocking every single statement on a physical disk sync barrier by default.
 
 > [!TIP]
@@ -70,20 +73,20 @@ This document records the reproducible small-scale head-to-head benchmark betwee
 
 ---
 
-### 3.2 V1 Wired Execution Paths: Fast Path vs `materialize_table()`
+### 3.2 Pre-V2 (V1) Execution Paths Behind These Historical Numbers
 
-As documented in [aidocs/architecture.md](file:///home/avisheks/Documents/dibs/vex/aidocs/architecture.md), `vex._vex` currently compiles the **V1 engine** (`include/` + `src/vx_db.c` + `src/vx_exec.c`), while V2 streaming operators (`src/vx_pipeline.c`, `src/vx_op_*.c`, `src/vx_sink_*.c`, `src/vx_seg.c`, `src/vx_art.c`, `src/vx_tx.c`) are standalone tested components not yet wired into Python.
+During the historical benchmark run recorded above, `vex._vex` compiled the **V1 engine** (`include/` + `vx_wmesh.c`), whereas the V2 streaming operators (`src/vx_pipeline.c`, `src/vx_op_*.c`, `src/vx_sink_*.c`, `src/vx_seg.c`, `src/vx_art.c`, `src/vx_tx.c`) have since been wired into `vex._vex` via `-DVEX_V2_ENGINE=1` ([aidocs/architecture.md](../../aidocs/architecture.md), [aidocs/current_status.md](../../aidocs/current_status.md)).
 
-Inside [vx_exec_program()](file:///home/avisheks/Documents/dibs/vex/src/vx_exec.c#L1994-L2020), queries follow one of three distinct paths:
+Inside V1 `vx_exec_program()`, queries followed one of three distinct paths:
 
 1. **O(1) PK Fast Path (`try_pk_fast_path`, Benchmark #2):**
-   Single-stage `table[$k]` lookups probe the 128-way sharded Robin Hood primary-key hash index ([src/vx_rhmap.c](file:///home/avisheks/Documents/dibs/vex/src/vx_rhmap.c)) directly and materialize only the single matching row (`2.49 ms` for 500 lookups).
+   Single-stage `table[$k]` lookups probe the 128-way sharded Robin Hood primary-key hash index ([src/vx_rhmap.c](../../src/vx_rhmap.c)) directly and materialize only the single matching row (`2.49 ms` for 500 lookups).
 2. **Morsel SIMD Fast Path (`try_morsel_fast_path`, Benchmark #6):**
-   Only activates when stage 0 is a single binary predicate on `f64`/`i64` (`col op lit`) and stage 1 is a group stage with 0 or 1 `i64` group key and `[count(), sum(col)]`. It runs across all `workers` threads with per-chunk `min`/`max` zone-map pruning and AVX2 filtering ([src/vx_simd_avx2.c](file:///home/avisheks/Documents/dibs/vex/src/vx_simd_avx2.c#L605-L655)), hitting **101–158 M rows/s** (`0.06–0.10 ms`).
+   Only activates when stage 0 is a single binary predicate on `f64`/`i64` (`col op lit`) and stage 1 is a group stage with 0 or 1 `i64` group key and `[count(), sum(col)]`. It runs across all `workers` threads with per-chunk `min`/`max` zone-map pruning and AVX2 filtering ([src/vx_simd_avx2.c](../../src/vx_simd_avx2.c#L605-L655)), hitting **101–158 M rows/s** (`0.06–0.10 ms`).
 3. **General Materialization Fallback (`materialize_table()`, Benchmarks #3, #4, #5, #7, #8, #9, #10):**
-   Any query outside those two shapes—including plain filter+projection (`orders[amount > 900.0] id, amount`), compound `and` filters, global `min`/`max`, high-cardinality `by user_id` (`2,000` groups), Top-K sorts, and hash joins—currently calls `materialize_table()` ([src/vx_exec.c](file:///home/avisheks/Documents/dibs/vex/src/vx_exec.c#L745-L790)), copying all live rows into a temporary `vx_wtable_t` before evaluating pipeline stages.
+   Any query outside those two shapes—including plain filter+projection (`orders[amount > 900.0] id, amount`), compound `and` filters, global `min`/`max`, high-cardinality `by user_id` (`2,000` groups), Top-K sorts, and hash joins—currently calls `materialize_table()` ([src/vx_exec.c](../../src/vx_exec.c#L745-L790)), copying all live rows into a temporary `vx_wtable_t` before evaluating pipeline stages.
    * Even with this V1 full-table copy, Vex stays **3.5x–47.3x** faster than SurrealDB embedded on `10,000` rows because operations stay inside contiguous C columnar arrays without document/CBOR decoding.
-   * Notice in Benchmark #8 (`Top-K Filter + Sort`, `4.12 ms` vs `14.53 ms`), V1 runs a full lock-free merge sort over filtered rows before slicing `[:10]`; wiring V2's $O(N \log K)$ `TopKSink` ([src/vx_sink_topk.c](file:///home/avisheks/Documents/dibs/vex/src/vx_sink_topk.c)) and streaming `vx_batch_t` pipeline eliminates both `materialize_table()` and full sorts.
+   * Notice in Benchmark #8 (`Top-K Filter + Sort`, `4.12 ms` vs `14.53 ms`), V1 runs a full lock-free merge sort over filtered rows before slicing `[:10]`; wiring V2's $O(N \log K)$ `TopKSink` ([src/vx_sink_topk.c](../../src/vx_sink_topk.c)) and streaming `vx_batch_t` pipeline eliminates both `materialize_table()` and full sorts.
 
 ---
 
@@ -105,7 +108,7 @@ To avoid artificially penalizing SurrealDB embedded (`surrealdb-3.0.0`), the ben
 
 ---
 
-### 3.5 Python VQL `|=` Upsert Note
+### 3.5 Pre-V2 Python VQL `|=` Upsert Note
 
-In V1 Python bindings ([python/vex_py.c](file:///home/avisheks/Documents/dibs/vex/python/vex_py.c#L167-L326)), `vx_normalize_query()` detects `|` to rewrite V2 pipe syntax and currently misparses V1's `|=` upsert operator (causing 1 tracked failure in [tests/test_m7_p0.py](file:///home/avisheks/Documents/dibs/vex/tests/test_m7_p0.py#L52-L79)). `db.put(table, row_dict, upsert=True)` bypasses the VQL parser and `vx_normalize_query()` completely—and note that `db.put()` defaults to `upsert=True` in Python.
+In the V1 Python bindings benchmarked in this report, `vx_normalize_query()` detected `|` to rewrite V2 pipe syntax and misparsed V1's `|=` upsert operator (noted in legacy [tests/test_m7_p0.py](../../tests/test_m7_p0.py)). In V2 (`-DVEX_V2_ENGINE=1`), `vx_normalize_query()` has been removed and [src/vx_parser.c](../../src/vx_parser.c) parses `|=` and `|` natively; `db.put(table, row_dict, upsert=True)` remains the parser-free fast path.
 

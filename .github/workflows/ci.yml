@@ -1,4 +1,4 @@
-name: Vex CI & Release
+name: Vex V2 CI
 
 on:
   push:
@@ -12,40 +12,27 @@ concurrency:
 
 jobs:
   c-sanitizers:
-    name: C11 Sanitizers & SLA Gate
-    runs-on: ubuntu-latest
-    env:
-      ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
-      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
-      TSAN_OPTIONS: "halt_on_error=1"
+    name: V2 C11 Sanitizers, SIMD Parity & OOM Sweep (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
 
-      - name: ASan + UBSan suite (M1-M9)
+      - name: Release library & AVX2/NEON isolation check
         run: |
-          make test-mem test-m2-mem test-m3-mem test-m4-mem \
-               test-m5-mem test-m7-mem test-m8-mem test-m9-mem
+          make -j4 lib
+          if [ "$(uname -m)" = "x86_64" ]; then
+            python3 -c "import glob, subprocess, sys; bad=[f for f in glob.glob('build/obj/release/**/*.o', recursive=True) if 'vx_simd_avx2' not in f and any(k in subprocess.check_output(['objdump','-d',f],text=True) for k in ('ymm','zmm','vmov','vpadd','vpxor','vpbroadcast'))]; print('AVX2 leaks:', bad); sys.exit(1 if bad else 0)"
+          fi
 
-      - name: TSan race suite (M1-M9)
-        run: |
-          make test-race test-m2-race test-m3-race test-m4-race \
-               test-m5-race test-m7-race test-m8-race test-m9-race
+      - name: Run release-gate C suites (CRC32, SIGBUS, SIMD parity, OOM sweep, TSan)
+        run: make -j4 check
 
-      - name: Release throughput & latency SLAs
-        run: |
-          make bench bench-m2 bench-m3 bench-m4 bench-m5 bench-m8 bench-m9
-
-  fuzz-smoke:
-    name: libFuzzer Smoke (Parser + WAL)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Clang
-        run: sudo apt-get update && sudo apt-get install -y clang
-
-      - name: Fuzz parser and WAL decoder
-        run: make fuzz-parser fuzz-wal
+      - name: Run all 24 V2 C11 unit/integration suites (ASan + UBSan + LSan + OOM)
+        run: make -j4 check-v2
 
   python-tests:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})
@@ -53,8 +40,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        os: [ubuntu-24.04, macos-15]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
 
@@ -62,18 +49,24 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install dev dependencies
-        run: python -m pip install --upgrade pip setuptools wheel pytest numpy
+      - name: Install test and interop dependencies
+        run: python -m pip install --upgrade pip setuptools wheel pytest numpy pyarrow polars duckdb
 
-      - name: Build native C11 extension
+      - name: Build native V2 CPython extension
         run: make build-py PYTHON=python
 
-      - name: Run full pytest suite (M6, M7, M9)
+      - name: Run V2 Python suites (core, Arrow interop, CLI)
         run: |
-          PYTHONPATH=python python -m pytest -v \
-            tests/test_m6_python.py \
-            tests/test_m7_p0.py \
-            tests/test_m9_release.py
+          PYTHONPATH=. python -m pytest -v \
+            tests/test_core.py \
+            tests/test_arrow_interop.py \
+            tests/test_v2_cli.py
+
+      - name: Run deterministic crash-loop recovery (Linux failpoints)
+        if: runner.os == 'Linux'
+        run: |
+          CFLAGS="-O1 -g -DVEX_ENABLE_FAILPOINTS=1" make build-py PYTHON=python
+          PYTHONPATH=. python -m pytest -v tests/test_crash_loop.py
 
   wheels:
     name: Build Portable Wheels (${{ matrix.os }})
@@ -82,59 +75,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     steps:
       - uses: actions/checkout@v4
 
       - name: Stage self-contained wheel build context
         run: |
           mkdir -p wheel-src/python
-          cp -r src include tests wheel-src/
-          cp python/pyproject.toml python/setup.py python/vex_py.c \
-             python/vex.pyi python/py.typed wheel-src/
-          cp python/vex.pyi python/py.typed wheel-src/python/
-          python3 -c '
-          from pathlib import Path
-          p = Path("wheel-src/setup.py")
-          p.write_text(p.read_text().replace("../src/", "src/").replace("../include", "include"))
-          '
+          cp -r src vex tests wheel-src/
+          cp pyproject.toml setup.py README.md LICENSE wheel-src/
+          cp python/vex_py.c python/vex_arrow.c python/vex_arrow.h wheel-src/python/
 
-      - name: Build & verify portable wheels with cibuildwheel
-        uses: pypa/cibuildwheel@v2.22
+      - name: Build & verify portable wheels with cibuildwheel v4
+        uses: pypa/cibuildwheel@v4.3.5
         with:
           package-dir: wheel-src
           output-dir: wheelhouse
         env:
-          CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-*"
+          CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-*"
           CIBW_SKIP: "*-manylinux_i686 *-musllinux_*"
           CIBW_TEST_REQUIRES: "pytest numpy"
-          CIBW_TEST_COMMAND: >-
-            pytest -v
-            {project}/tests/test_m6_python.py
-            {project}/tests/test_m7_p0.py
-            {project}/tests/test_m9_release.py
-            -k "not flock_rejection"
+          CIBW_TEST_COMMAND: "pytest -v {project}/tests/test_core.py {project}/tests/test_v2_cli.py"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}
+          name: vex-ci-wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
-
-  release:
-    name: Publish to PyPI
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [wheels, fuzz-smoke]
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: wheels-*
-          path: dist
-          merge-multiple: true
-
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist
-

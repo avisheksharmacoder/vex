@@ -100,6 +100,7 @@ typedef struct vx_res_lstate {
     uint32_t        cap_batches;
     uint64_t        local_rows;
     uint32_t        ncols;
+    const uint32_t *table_col_ids;
 } vx_res_lstate_t;
 
 static vx_status_t vx_res_init_global(const vx_sink_t *sk, vx_exec_ctx_t *ctx, void **gstate) {
@@ -128,8 +129,9 @@ static vx_status_t vx_res_init_local(const vx_sink_t *sk, vx_exec_ctx_t *ctx,
     const vx_result_cfg_t *cfg = (const vx_result_cfg_t *)sk->plan_cfg;
     vx_res_lstate_t       *l   = (vx_res_lstate_t *)calloc(1u, sizeof(*l));
     if (!l) return VX_ERR_OOM;
-    l->ncols = cfg->ncols;
-    *lstate  = l;
+    l->ncols         = cfg->ncols;
+    l->table_col_ids = cfg->table_col_ids;
+    *lstate          = l;
     return VX_OK;
 }
 
@@ -152,7 +154,13 @@ static vx_op_res_t vx_res_sink_consume(const vx_sink_t *sk, vx_exec_ctx_t *ctx,
     vx_vec_t      *cols = (vx_vec_t *)calloc(nc ? nc : 1u, sizeof(*cols));
     if (!cols) return VX_OP_OOM;
 
+    vx_status_t fail_st = VX_ERR_OOM;
     for (uint32_t c = 0; c < nc; ++c) {
+        if (in->cols[c].kind == VX_VEC_DEFERRED) {
+            uint32_t tcol = l->table_col_ids ? l->table_col_ids[c] : c;
+            fail_st = vx_batch_materialize_col(in, c, tcol, ctx->scratch);
+            if (fail_st != VX_OK) goto fail;
+        }
         const vx_vec_t *src = &in->cols[c];
         bool can_zero_copy  = in->sel.is_identity &&
                               src->kind == VX_VEC_FLAT &&
@@ -164,10 +172,10 @@ static vx_op_res_t vx_res_sink_consume(const vx_sink_t *sk, vx_exec_ctx_t *ctx,
         } else {
             if (!l->out_arena) {
                 l->out_arena = vx_arena_create(VX_RES_ARENA_INIT, VX_RES_ARENA_MAX, 0);
-                if (!l->out_arena) goto oom;
+                if (!l->out_arena) { fail_st = VX_ERR_OOM; goto fail; }
             }
-            vx_status_t st = vx_vec_compact(src, &in->sel, l->out_arena, &cols[c]);
-            if (st != VX_OK) goto oom;
+            fail_st = vx_vec_compact(src, &in->sel, l->out_arena, &cols[c]);
+            if (fail_st != VX_OK) goto fail;
         }
     }
 
@@ -177,10 +185,11 @@ static vx_op_res_t vx_res_sink_consume(const vx_sink_t *sk, vx_exec_ctx_t *ctx,
     l->local_rows += in->sel.count;
     return VX_OP_NEED_MORE_INPUT;
 
-oom:
+fail:
     for (uint32_t j = 0; j < nc; ++j) vx_owner_release(cols[j].owner);
     free(cols);
-    return VX_OP_OOM;
+    if (ctx->err) ctx->err->code = fail_st;
+    return (fail_st == VX_ERR_OOM) ? VX_OP_OOM : VX_OP_ERR;
 }
 
 static vx_status_t vx_res_combine(const vx_sink_t *sk, vx_exec_ctx_t *ctx,
@@ -421,3 +430,95 @@ const vx_sink_vtbl_t VX_SINK_RESULT = {
     .destroy_local  = vx_res_destroy_local,
     .destroy_global = vx_res_destroy_global
 };
+
+vx_result_t *vx_result_create_empty(void) {
+    vx_result_cfg_t cfg = {
+        .ncols     = 0u,
+        .col_names = NULL,
+        .col_types = NULL
+    };
+    return vx_result_create(&cfg);
+}
+
+vx_result_t *vx_result_create_single_str(const char *col_name, const char *str) {
+    const char      *names[1] = { col_name ? col_name : "val" };
+    const vx_type_t  types[1] = { VX_TYPE_STR };
+    vx_result_cfg_t  cfg      = { .ncols = 1u, .col_names = names, .col_types = types };
+
+    vx_result_t *res = vx_result_create(&cfg);
+    if (!res) return NULL;
+
+    const char *s   = str ? str : "";
+    size_t      len = strlen(s);
+    if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
+
+    vx_arena_t *arena = vx_arena_create(len + 256u, 0u, 0u);
+    if (!arena) {
+        vx_owner_release(&res->hdr);
+        return NULL;
+    }
+
+    vx_strview_t *sv = (vx_strview_t *)vx_arena_alloc_aligned(arena, sizeof(*sv), 64u);
+    if (!sv) {
+        vx_owner_release(&arena->hdr);
+        vx_owner_release(&res->hdr);
+        return NULL;
+    }
+
+    vx_strpool_t *sp = NULL;
+    if (len <= (size_t)VX_STR_INLINE_MAX) {
+        *sv = vx_strview_inline((const uint8_t *)s, (int32_t)len);
+    } else {
+        sp                   = (vx_strpool_t *)vx_arena_calloc(arena, 1u, sizeof(*sp));
+        const uint8_t **ptrs = (const uint8_t **)vx_arena_alloc(arena, sizeof(*ptrs));
+        int64_t        *lens = (int64_t *)vx_arena_alloc(arena, sizeof(*lens));
+        uint8_t        *buf  = (uint8_t *)vx_arena_alloc(arena, len);
+        if (!sp || !ptrs || !lens || !buf) {
+            vx_owner_release(&arena->hdr);
+            vx_owner_release(&res->hdr);
+            return NULL;
+        }
+        memcpy(buf, s, len);
+        ptrs[0]     = buf;
+        lens[0]     = (int64_t)len;
+        sp->ptrs    = ptrs;
+        sp->lens    = lens;
+        sp->owners  = NULL; /* backing bytes live inside `arena`, retained below */
+        sp->nbufs   = 1u;
+        sp->cap     = 1u;
+
+        memset(sv, 0, sizeof(*sv));
+        sv->out.len = (int32_t)len;
+        memcpy(sv->out.prefix, buf, 4u);
+        sv->out.buf_idx = 0;
+        sv->out.offset  = 0;
+    }
+
+    res->batches = (vx_res_batch_t *)calloc(1u, sizeof(vx_res_batch_t));
+    if (!res->batches) {
+        vx_owner_release(&arena->hdr);
+        vx_owner_release(&res->hdr);
+        return NULL;
+    }
+    res->batches[0].cols = (vx_vec_t *)calloc(1u, sizeof(vx_vec_t));
+    if (!res->batches[0].cols) {
+        vx_owner_release(&arena->hdr);
+        vx_owner_release(&res->hdr);
+        return NULL;
+    }
+
+    res->batches[0].nrows            = 1u;
+    res->batches[0].cols[0].type     = VX_TYPE_STR;
+    res->batches[0].cols[0].kind     = VX_VEC_FLAT;
+    res->batches[0].cols[0].has_nulls = 0u;
+    res->batches[0].cols[0].phys_len = 1u;
+    res->batches[0].cols[0].data     = sv;
+    res->batches[0].cols[0].validity = NULL;
+    res->batches[0].cols[0].strpool  = sp;
+    res->batches[0].cols[0].owner    = &arena->hdr; /* transfers sole ref to result batch */
+
+    res->nbatches   = 1u;
+    res->cap_batches = 1u;
+    res->total_rows = 1ULL;
+    return res;
+}

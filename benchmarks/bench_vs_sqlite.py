@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
-"""Comprehensive single-core benchmark suite: Vex v1.0 vs SQLite3 vs DuckDB.
+"""Reproducible head-to-head benchmark: Vex V2 vs SQLite3 (and DuckDB if installed).
 
-Evaluates single-threaded performance across:
-  1. Bulk row ingestion (Vex SPSC put+flush vs SQLite executemany vs DuckDB Appender)
-  2. O(1) primary key point lookups (Robin Hood hash index vs B-Tree vs DuckDB)
-  3. O(1) primary key point updates (CoW tombstoning vs B-Tree update)
-  4. High-selectivity branchless filter scan (Raw columnar scan + AVX2 predicate)
-  5. Compound range filter (Multi-condition predicate evaluation)
-  6. Full-table multi-aggregation (SIMD vector reduction: count, sum, min, max)
-  7. Filtered group-by aggregation (Morsel SIMD fast-path on low cardinality)
-  8. High-cardinality group-by aggregation (Robin Hood hash grouping across 40k groups)
-  9. Top-K sort with limit (Quicksort + slice vs ORDER BY ... LIMIT)
- 10. Inner hash join + group aggregation (Morsel hash join on single thread)
- 11. End-to-end query -> NumPy array sum (PEP 3118 zero-copy export)
- 12. Zero-copy NumPy view handoff (Sub-microsecond direct buffer mapping)
+Covers:
+  1. Bulk row ingestion (Vex with db.tx() + tx.put() vs SQLite executemany vs DuckDB Appender/executemany)
+  2. O(1) primary-key point lookups
+  3. Filtered group aggregation (V2 streaming pipeline + AVX2/NEON SIMD)
+  4. Inner hash join + group aggregation
+  5. End-to-end query -> NumPy array export (PEP 3118 zero-copy vs materialization)
 """
 
 from __future__ import annotations
@@ -34,10 +27,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+# Allow running directly from repo root without installing wheel
 ROOT = Path(__file__).resolve().parent.parent
-PY_DIR = ROOT / "python"
-if str(PY_DIR) not in sys.path:
-    sys.path.insert(0, str(PY_DIR))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import vex
 
@@ -83,7 +76,6 @@ def build_datasets(
     n_orders: int,
     n_users: int,
     n_lookups: int,
-    n_updates: int,
     seed: int,
 ) -> dict[str, Any]:
     """Pre-generate deterministic dicts & tuples so RNG/object creation is never timed."""
@@ -107,8 +99,6 @@ def build_datasets(
     expect_agg = {b: [0, 0.0] for b in range(8)}
     expect_join = {c: [0, 0.0] for c in COUNTRIES}
     expect_total_amt = 0.0
-    expect_min_amt = float("inf")
-    expect_max_amt = float("-inf")
     amount_by_id: dict[int, float] = {}
 
     for oid in range(1, n_orders + 1):
@@ -130,11 +120,6 @@ def build_datasets(
         )
 
         expect_total_amt += amount
-        if amount < expect_min_amt:
-            expect_min_amt = amount
-        if amount > expect_max_amt:
-            expect_max_amt = amount
-
         if amount > 500.0:
             expect_agg[bucket][0] += 1
             expect_agg[bucket][1] += amount
@@ -148,9 +133,6 @@ def build_datasets(
         amount_by_id[k] = float((k * 37) % 1000) + 0.5
     expect_pk_sum = sum(amount_by_id[k] for k in lookup_keys)
 
-    update_keys = [rng.randint(1, n_orders) for _ in range(n_updates)]
-    update_vals = [float((k * 13) % 500) + 7000.5 for k in update_keys]
-
     return {
         "user_tuples": user_tuples,
         "user_dicts": user_dicts,
@@ -158,13 +140,9 @@ def build_datasets(
         "order_tuples_duck": order_tuples_duck,
         "order_dicts": order_dicts,
         "lookup_keys": lookup_keys,
-        "update_keys": update_keys,
-        "update_vals": update_vals,
         "expect_agg": expect_agg,
         "expect_join": expect_join,
         "expect_total_amt": expect_total_amt,
-        "expect_min_amt": expect_min_amt,
-        "expect_max_amt": expect_max_amt,
         "expect_pk_sum": expect_pk_sum,
     }
 
@@ -190,11 +168,11 @@ def open_sqlite(path: str | None) -> sqlite3.Connection:
     return conn
 
 
-def open_duckdb(path: str | None) -> Any:
+def open_duckdb(path: str | None, workers: int) -> Any:
     assert duckdb is not None
     con = duckdb.connect(
         database=":memory:" if path is None else path,
-        config={"threads": 1},
+        config={"threads": workers},
     )
     con.execute(
         "CREATE TABLE users (id UBIGINT PRIMARY KEY, country VARCHAR NOT NULL, tier BIGINT NOT NULL)"
@@ -208,8 +186,8 @@ def open_duckdb(path: str | None) -> Any:
     return con
 
 
-def open_vex(path: str | None, chunk_rows: int) -> vex.Database:
-    db = vex.open(path, workers=1, chunk_rows=chunk_rows, fsync=(path is not None))
+def open_vex(path: str | None, workers: int, chunk_rows: int) -> vex.Database:
+    db = vex.open(path, workers=workers, chunk_rows=chunk_rows, wal_sync=(path is not None))
     db.q("table users { id: u64 key, country: str, tier: i64 }", sync=True)
     db.q(
         "table orders { id: u64 key, user_id: u64 -> users.id, bucket: i64, amount: f64, paid: bool }",
@@ -240,10 +218,10 @@ def verify_join(rows: list[tuple[Any, ...]], expect: dict[str, list[Any]], label
 
 
 def format_markdown_table(rows: list[BenchRow], has_duckdb: bool) -> str:
-    headers = ["Single-Core Benchmark", "Vex (ms)", "SQLite3 (ms)"]
+    headers = ["Benchmark", "Vex (ms)", "SQLite3 (ms)"]
     if has_duckdb:
         headers.append("DuckDB (ms)")
-    headers.extend(["Vex Metric", "vs SQLite3"])
+    headers.extend(["Vex Throughput", "vs SQLite3"])
     if has_duckdb:
         headers.append("vs DuckDB")
 
@@ -275,20 +253,20 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
     n_orders = args.rows
     n_users = max(100, args.users if args.users is not None else n_orders // 5)
     n_lookups = args.pk_lookups
-    n_updates = args.pk_updates
+    workers = args.workers
 
-    data = build_datasets(n_orders, n_users, n_lookups, n_updates, args.seed)
+    data = build_datasets(n_orders, n_users, n_lookups, args.seed)
     total_inserted = n_orders + n_users
     results: list[BenchRow] = []
 
-    with tempfile.TemporaryDirectory(prefix="vex_sc_bench_") as tmpdir:
-        vex_path = None if args.mode == "memory" else str(Path(tmpdir) / "bench.wal")
+    with tempfile.TemporaryDirectory(prefix="vex_bench_") as tmpdir:
+        vex_path = None if args.mode == "memory" else str(Path(tmpdir) / "vex_db")
         sql_path = None if args.mode == "memory" else str(Path(tmpdir) / "bench.sqlite")
         duck_path = None if args.mode == "memory" else str(Path(tmpdir) / "bench.duckdb")
 
-        vdb = open_vex(vex_path, args.chunk_rows)
+        vdb = open_vex(vex_path, workers, args.chunk_rows)
         sdb = open_sqlite(sql_path)
-        ddb = open_duckdb(duck_path) if duckdb is not None else None
+        ddb = open_duckdb(duck_path, workers) if duckdb is not None else None
 
         try:
             # ------------------------------------------------------------------
@@ -296,11 +274,11 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
             # ------------------------------------------------------------------
             gc.collect()
             t0 = time.perf_counter()
-            for u in data["user_dicts"]:
-                vdb.put("users", u, sync=False)
-            for o in data["order_dicts"]:
-                vdb.put("orders", o, sync=False)
-            vdb.flush()
+            with vdb.tx() as tx:
+                for u in data["user_dicts"]:
+                    tx.put("users", u)
+                for o in data["order_dicts"]:
+                    tx.put("orders", o)
             vex_ins_ms = (time.perf_counter() - t0) * 1000.0
 
             gc.collect()
@@ -324,6 +302,7 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
                     ddb.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?)", data["order_tuples_duck"])
                 duck_ins_ms = (time.perf_counter() - t0) * 1000.0
 
+            # Sanity-check row counts
             assert vdb.q("orders { n: count() }")["n"][0] == n_orders
             assert sdb.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == n_orders
             if ddb is not None:
@@ -343,20 +322,20 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
             )
 
             # ------------------------------------------------------------------
-            # 2. O(1) PK POINT LOOKUPS
+            # 2. O(1) PK LOOKUPS
             # ------------------------------------------------------------------
-            lookup_keys = data["lookup_keys"]
+            keys = data["lookup_keys"]
 
             def vex_pk() -> float:
                 acc = 0.0
-                for k in lookup_keys:
+                for k in keys:
                     acc += vdb.q("orders[$k] amount", k=k)["amount"][0]
                 return acc
 
             def sql_pk() -> float:
                 cur = sdb.cursor()
                 acc = 0.0
-                for k in lookup_keys:
+                for k in keys:
                     acc += cur.execute("SELECT amount FROM orders WHERE id = ?", (k,)).fetchone()[0]
                 return acc
 
@@ -369,7 +348,7 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
             if ddb is not None:
                 def duck_pk() -> float:
                     acc = 0.0
-                    for k in lookup_keys:
+                    for k in keys:
                         acc += ddb.execute("SELECT amount FROM orders WHERE id = ?", [k]).fetchone()[0]
                     return acc
 
@@ -390,187 +369,39 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
             )
 
             # ------------------------------------------------------------------
-            # 3. HIGH-SELECTIVITY BRANCHLESS FILTER SCAN
+            # 3. FILTERED GROUP AGGREGATION (Vex Morsel SIMD Fast Path)
             # ------------------------------------------------------------------
-            vex_scan_q = "orders[amount > 900.0] amount"
-            sql_scan_q = "SELECT amount FROM orders WHERE amount > 900.0"
-
-            vex_scan_ms, v_cnt = time_fn(lambda: vdb.q(vex_scan_q).nrows, iters=args.iters)
-            sql_scan_ms, s_cnt = time_fn(lambda: len(sdb.execute(sql_scan_q).fetchall()), iters=args.iters)
-            assert v_cnt == s_cnt
-
-            duck_scan_ms: float | None = None
-            if ddb is not None:
-                duck_scan_ms, d_cnt = time_fn(lambda: len(ddb.execute(sql_scan_q).fetchall()), iters=args.iters)
-                assert v_cnt == d_cnt
-
-            scan_mrows = (n_orders / (vex_scan_ms / 1000.0)) / 1e6
-            results.append(
-                BenchRow(
-                    benchmark=f"3. Branchless Filter Scan (>900.0)",
-                    vex_ms=vex_scan_ms,
-                    sqlite_ms=sql_scan_ms,
-                    duckdb_ms=duck_scan_ms,
-                    vex_metric=f"{scan_mrows:.1f} M rows/s",
-                    vs_sqlite=sql_scan_ms / vex_scan_ms,
-                    vs_duckdb=(duck_scan_ms / vex_scan_ms) if duck_scan_ms else None,
-                )
-            )
-
-            # ------------------------------------------------------------------
-            # 4. COMPOUND RANGE FILTER (Conjunction && / and)
-            # ------------------------------------------------------------------
-            vex_range_q = "orders[bucket == 3 and amount >= 200.0 and amount <= 600.0] amount"
-            sql_range_q = "SELECT amount FROM orders WHERE bucket = 3 AND amount >= 200.0 AND amount <= 600.0"
-
-            vex_rng_ms, v_rcnt = time_fn(lambda: vdb.q(vex_range_q).nrows, iters=args.iters)
-            sql_rng_ms, s_rcnt = time_fn(lambda: len(sdb.execute(sql_range_q).fetchall()), iters=args.iters)
-            assert v_rcnt == s_rcnt
-
-            duck_rng_ms: float | None = None
-            if ddb is not None:
-                duck_rng_ms, d_rcnt = time_fn(lambda: len(ddb.execute(sql_range_q).fetchall()), iters=args.iters)
-                assert v_rcnt == d_rcnt
-
-            rng_mrows = (n_orders / (vex_rng_ms / 1000.0)) / 1e6
-            results.append(
-                BenchRow(
-                    benchmark=f"4. Compound Range Filter (3 preds)",
-                    vex_ms=vex_rng_ms,
-                    sqlite_ms=sql_rng_ms,
-                    duckdb_ms=duck_rng_ms,
-                    vex_metric=f"{rng_mrows:.1f} M rows/s",
-                    vs_sqlite=sql_rng_ms / vex_rng_ms,
-                    vs_duckdb=(duck_rng_ms / vex_rng_ms) if duck_rng_ms else None,
-                )
-            )
-
-            # ------------------------------------------------------------------
-            # 5. FULL-TABLE MULTI-AGGREGATION (SIMD Reduction)
-            # ------------------------------------------------------------------
-            vex_magg_q = "orders { n: count(), s: sum(amount), mi: min(amount), ma: max(amount) }"
-            sql_magg_q = "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders"
-
-            vex_magg_ms, v_magg = time_fn(lambda: vdb.q(vex_magg_q).rows()[0], iters=args.iters)
-            sql_magg_ms, s_magg = time_fn(lambda: sdb.execute(sql_magg_q).fetchone(), iters=args.iters)
-            assert v_magg[0] == s_magg[0] == n_orders
-            assert math.isclose(v_magg[1], s_magg[1], rel_tol=1e-5)
-            assert math.isclose(v_magg[2], s_magg[2], rel_tol=1e-5)
-            assert math.isclose(v_magg[3], s_magg[3], rel_tol=1e-5)
-
-            duck_magg_ms: float | None = None
-            if ddb is not None:
-                duck_magg_ms, d_magg = time_fn(lambda: ddb.execute(sql_magg_q).fetchone(), iters=args.iters)
-                assert v_magg[0] == d_magg[0]
-
-            magg_mrows = (n_orders / (vex_magg_ms / 1000.0)) / 1e6
-            results.append(
-                BenchRow(
-                    benchmark=f"5. Multi-Agg (count, sum, min, max)",
-                    vex_ms=vex_magg_ms,
-                    sqlite_ms=sql_magg_ms,
-                    duckdb_ms=duck_magg_ms,
-                    vex_metric=f"{magg_mrows:.1f} M rows/s",
-                    vs_sqlite=sql_magg_ms / vex_magg_ms,
-                    vs_duckdb=(duck_magg_ms / vex_magg_ms) if duck_magg_ms else None,
-                )
-            )
-
-            # ------------------------------------------------------------------
-            # 6. FILTERED GROUP-BY AGGREGATION (Low Cardinality: 8 Buckets)
-            # ------------------------------------------------------------------
-            vex_gagg_q = "orders[amount > 500.0] by bucket { n: count(), s: sum(amount) } sort bucket"
-            sql_gagg_q = (
+            vex_agg_q = "orders[amount > 500.0] by bucket { n: count(), s: sum(amount) } sort bucket"
+            sql_agg_q = (
                 "SELECT bucket, COUNT(*), SUM(amount) FROM orders "
                 "WHERE amount > 500.0 GROUP BY bucket ORDER BY bucket"
             )
 
-            vex_gagg_ms, v_gagg = time_fn(lambda: vdb.q(vex_gagg_q).rows(), iters=args.iters)
-            sql_gagg_ms, s_gagg = time_fn(lambda: sdb.execute(sql_gagg_q).fetchall(), iters=args.iters)
-            verify_agg(v_gagg, data["expect_agg"], "Vex low-card agg")
-            verify_agg(s_gagg, data["expect_agg"], "SQLite low-card agg")
+            vex_agg_ms, v_agg = time_fn(lambda: vdb.q(vex_agg_q).rows(), iters=args.iters)
+            sql_agg_ms, s_agg = time_fn(lambda: sdb.execute(sql_agg_q).fetchall(), iters=args.iters)
+            verify_agg(v_agg, data["expect_agg"], "Vex agg")
+            verify_agg(s_agg, data["expect_agg"], "SQLite agg")
 
-            duck_gagg_ms: float | None = None
+            duck_agg_ms: float | None = None
             if ddb is not None:
-                duck_gagg_ms, d_gagg = time_fn(lambda: ddb.execute(sql_gagg_q).fetchall(), iters=args.iters)
-                verify_agg(d_gagg, data["expect_agg"], "DuckDB low-card agg")
+                duck_agg_ms, d_agg = time_fn(lambda: ddb.execute(sql_agg_q).fetchall(), iters=args.iters)
+                verify_agg(d_agg, data["expect_agg"], "DuckDB agg")
 
-            gagg_mrows = (n_orders / (vex_gagg_ms / 1000.0)) / 1e6
+            agg_mrows = (n_orders / (vex_agg_ms / 1000.0)) / 1e6
             results.append(
                 BenchRow(
-                    benchmark=f"6. Filtered Group-By (8 buckets)",
-                    vex_ms=vex_gagg_ms,
-                    sqlite_ms=sql_gagg_ms,
-                    duckdb_ms=duck_gagg_ms,
-                    vex_metric=f"{gagg_mrows:.1f} M rows/s",
-                    vs_sqlite=sql_gagg_ms / vex_gagg_ms,
-                    vs_duckdb=(duck_gagg_ms / vex_gagg_ms) if duck_gagg_ms else None,
+                    benchmark=f"3. Filtered Group Agg ({n_orders:,} rows)",
+                    vex_ms=vex_agg_ms,
+                    sqlite_ms=sql_agg_ms,
+                    duckdb_ms=duck_agg_ms,
+                    vex_metric=f"{agg_mrows:.1f} M rows/s",
+                    vs_sqlite=sql_agg_ms / vex_agg_ms,
+                    vs_duckdb=(duck_agg_ms / vex_agg_ms) if duck_agg_ms else None,
                 )
             )
 
             # ------------------------------------------------------------------
-            # 7. HIGH-CARDINALITY GROUP-BY (40,000 User Groups)
-            # ------------------------------------------------------------------
-            vex_hcard_q = "orders by user_id { n: count(), s: sum(amount) }"
-            sql_hcard_q = "SELECT user_id, COUNT(*), SUM(amount) FROM orders GROUP BY user_id"
-
-            vex_hc_ms, v_hres = time_fn(lambda: vdb.q(vex_hcard_q).nrows, iters=args.iters)
-            sql_hc_ms, s_hres = time_fn(lambda: len(sdb.execute(sql_hcard_q).fetchall()), iters=args.iters)
-            assert v_hres == s_hres == n_users
-
-            duck_hc_ms: float | None = None
-            if ddb is not None:
-                duck_hc_ms, d_hres = time_fn(lambda: len(ddb.execute(sql_hcard_q).fetchall()), iters=args.iters)
-                assert v_hres == d_hres
-
-            hc_mrows = (n_orders / (vex_hc_ms / 1000.0)) / 1e6
-            results.append(
-                BenchRow(
-                    benchmark=f"7. High-Card Group-By ({n_users:,} groups)",
-                    vex_ms=vex_hc_ms,
-                    sqlite_ms=sql_hc_ms,
-                    duckdb_ms=duck_hc_ms,
-                    vex_metric=f"{hc_mrows:.1f} M rows/s",
-                    vs_sqlite=sql_hc_ms / vex_hc_ms,
-                    vs_duckdb=(duck_hc_ms / vex_hc_ms) if duck_hc_ms else None,
-                )
-            )
-
-            # ------------------------------------------------------------------
-            # 8. TOP-K SORT WITH LIMIT (Filtered Top-10 Slice)
-            # ------------------------------------------------------------------
-            vex_topk_q = "orders[paid] amount sort -amount [:10]"
-            sql_topk_q = "SELECT amount FROM orders WHERE paid = 1 ORDER BY amount DESC LIMIT 10"
-            duck_topk_q = "SELECT amount FROM orders WHERE paid ORDER BY amount DESC LIMIT 10"
-
-            vex_topk_ms, v_topk = time_fn(lambda: [r[0] for r in vdb.q(vex_topk_q).rows()], iters=args.iters)
-            sql_topk_ms, s_topk = time_fn(lambda: [r[0] for r in sdb.execute(sql_topk_q).fetchall()], iters=args.iters)
-            assert len(v_topk) == len(s_topk) == 10
-            for i in range(10):
-                assert math.isclose(v_topk[i], s_topk[i], rel_tol=1e-9)
-
-            duck_topk_ms: float | None = None
-            if ddb is not None:
-                duck_topk_ms, d_topk = time_fn(lambda: [r[0] for r in ddb.execute(duck_topk_q).fetchall()], iters=args.iters)
-                assert len(d_topk) == 10
-                for i in range(10):
-                    assert math.isclose(v_topk[i], d_topk[i], rel_tol=1e-9)
-
-            topk_mrows = (n_orders / (vex_topk_ms / 1000.0)) / 1e6
-            results.append(
-                BenchRow(
-                    benchmark=f"8. Top-K Filter + Sort ([:10])",
-                    vex_ms=vex_topk_ms,
-                    sqlite_ms=sql_topk_ms,
-                    duckdb_ms=duck_topk_ms,
-                    vex_metric=f"{topk_mrows:.1f} M rows/s",
-                    vs_sqlite=sql_topk_ms / vex_topk_ms,
-                    vs_duckdb=(duck_topk_ms / vex_topk_ms) if duck_topk_ms else None,
-                )
-            )
-
-            # ------------------------------------------------------------------
-            # 9. INNER HASH JOIN + GROUP AGGREGATION
+            # 4. HASH JOIN + GROUP AGGREGATION (orders & users)
             # ------------------------------------------------------------------
             vex_join_q = (
                 "orders[paid] & users by users.country { n: count(), rev: sum(amount) } sort -rev"
@@ -588,18 +419,18 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
 
             vex_join_ms, v_join = time_fn(lambda: vdb.q(vex_join_q).rows(), iters=args.iters)
             sql_join_ms, s_join = time_fn(lambda: sdb.execute(sql_join_q).fetchall(), iters=args.iters)
-            verify_join(v_join, data["expect_join"], "Vex single-core join")
-            verify_join(s_join, data["expect_join"], "SQLite single-core join")
+            verify_join(v_join, data["expect_join"], "Vex join")
+            verify_join(s_join, data["expect_join"], "SQLite join")
 
             duck_join_ms: float | None = None
             if ddb is not None:
                 duck_join_ms, d_join = time_fn(lambda: ddb.execute(duck_join_q).fetchall(), iters=args.iters)
-                verify_join(d_join, data["expect_join"], "DuckDB single-core join")
+                verify_join(d_join, data["expect_join"], "DuckDB join")
 
             join_mrows = (n_orders / (vex_join_ms / 1000.0)) / 1e6
             results.append(
                 BenchRow(
-                    benchmark=f"9. Hash Join + Agg ({n_orders:,} x {n_users:,})",
+                    benchmark=f"4. Hash Join + Agg ({n_orders:,} x {n_users:,})",
                     vex_ms=vex_join_ms,
                     sqlite_ms=sql_join_ms,
                     duckdb_ms=duck_join_ms,
@@ -610,12 +441,13 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
             )
 
             # ------------------------------------------------------------------
-            # 10 & 11. ZERO-COPY NUMPY EXPORT & VIEW HANDOFF
+            # 5. ZERO-COPY NUMPY EXPORT (Query -> ndarray + pure view handoff)
             # ------------------------------------------------------------------
             if np is not None:
                 def vex_np_e2e() -> float:
                     res = vdb.q("orders amount")
                     arr = res["amount"].np()
+                    assert arr.flags.writeable is False
                     return float(arr.sum())
 
                 def sql_np_e2e() -> float:
@@ -628,7 +460,8 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
 
                 vex_np_ms, v_nsum = time_fn(vex_np_e2e, iters=args.iters)
                 sql_np_ms, s_nsum = time_fn(sql_np_e2e, iters=args.iters)
-                assert math.isclose(v_nsum, s_nsum, rel_tol=1e-5)
+                assert math.isclose(v_nsum, data["expect_total_amt"], rel_tol=1e-9)
+                assert math.isclose(s_nsum, data["expect_total_amt"], rel_tol=1e-9)
 
                 duck_np_ms: float | None = None
                 if ddb is not None:
@@ -637,12 +470,12 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
                         return float(arr.sum())
 
                     duck_np_ms, d_nsum = time_fn(duck_np_e2e, iters=args.iters)
-                    assert math.isclose(v_nsum, d_nsum, rel_tol=1e-5)
+                    assert math.isclose(d_nsum, data["expect_total_amt"], rel_tol=1e-9)
 
                 np_mrows = (n_orders / (vex_np_ms / 1000.0)) / 1e6
                 results.append(
                     BenchRow(
-                        benchmark=f"10. Query -> NumPy + sum ({n_orders:,} f64)",
+                        benchmark=f"5a. Query -> NumPy + sum ({n_orders:,} f64)",
                         vex_ms=vex_np_ms,
                         sqlite_ms=sql_np_ms,
                         duckdb_ms=duck_np_ms,
@@ -652,13 +485,14 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
                     )
                 )
 
-                # Pure zero-copy view handoff
+                # Pure zero-copy view handoff (already-executed Result -> NumPy ndarray)
                 pinned_res = vdb.q("orders amount")
                 col_view = pinned_res["amount"]
                 sql_rows = sdb.execute("SELECT amount FROM orders").fetchall()
 
                 def vex_view_only() -> Any:
-                    return col_view.np()
+                    a = col_view.np()
+                    return a
 
                 def sql_copy_only() -> Any:
                     return np.fromiter((r[0] for r in sql_rows), dtype=np.float64, count=n_orders)
@@ -670,7 +504,7 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
 
                 results.append(
                     BenchRow(
-                        benchmark=f"11. Result -> NumPy Handoff (0-copy)",
+                        benchmark=f"5b. Result -> NumPy Handoff (0-copy)",
                         vex_ms=vex_v_ms,
                         sqlite_ms=sql_v_ms,
                         duckdb_ms=None,
@@ -679,48 +513,6 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
                         vs_duckdb=None,
                     )
                 )
-
-            # ------------------------------------------------------------------
-            # 12. O(1) PK POINT UPDATES (Run last to preserve read invariants)
-            # ------------------------------------------------------------------
-            up_keys = data["update_keys"]
-            up_vals = data["update_vals"]
-
-            def vex_pk_update() -> None:
-                for k, v in zip(up_keys, up_vals):
-                    vdb.q("orders[$k] = { amount: $v }", k=k, v=v)
-
-            def sql_pk_update() -> None:
-                with sdb:
-                    for k, v in zip(up_keys, up_vals):
-                        sdb.execute("UPDATE orders SET amount = ? WHERE id = ?", (v, k))
-
-            vex_up_ms, _ = time_fn(vex_pk_update, iters=args.iters)
-            sql_up_ms, _ = time_fn(sql_pk_update, iters=args.iters)
-
-            duck_up_ms: float | None = None
-            if ddb is not None:
-                def duck_pk_update() -> None:
-                    for k, v in zip(up_keys, up_vals):
-                        ddb.execute("UPDATE orders SET amount = ? WHERE id = ?", [v, k])
-
-                duck_up_ms, _ = time_fn(duck_pk_update, iters=max(1, min(3, args.iters)))
-
-            k0, v0 = up_keys[0], up_vals[0]
-            assert math.isclose(vdb.q("orders[$k] amount", k=k0)["amount"][0], v0, rel_tol=1e-9)
-
-            up_kops = (n_updates / (vex_up_ms / 1000.0)) / 1e3
-            results.append(
-                BenchRow(
-                    benchmark=f"12. O(1) PK Updates ({n_updates:,} ops)",
-                    vex_ms=vex_up_ms,
-                    sqlite_ms=sql_up_ms,
-                    duckdb_ms=duck_up_ms,
-                    vex_metric=f"{up_kops:,.1f}k ops/s",
-                    vs_sqlite=sql_up_ms / vex_up_ms,
-                    vs_duckdb=(duck_up_ms / vex_up_ms) if duck_up_ms else None,
-                )
-            )
         finally:
             vdb.close()
             sdb.close()
@@ -731,12 +523,12 @@ def run_suite(args: argparse.Namespace) -> list[BenchRow]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Single-Core Benchmark: Vex v1.0 vs SQLite3 vs DuckDB.")
-    p.add_argument("--rows", type=int, default=200_000, help="Number of order rows (default: 200000)")
+    p = argparse.ArgumentParser(description="Benchmark Vex V2 vs SQLite3 and DuckDB.")
+    p.add_argument("--rows", type=int, default=50_000, help="Number of order rows (default: 50000)")
     p.add_argument("--users", type=int, default=None, help="Number of user rows (default: rows // 5)")
     p.add_argument("--pk-lookups", type=int, default=5_000, help="Random PK lookups (default: 5000)")
-    p.add_argument("--pk-updates", type=int, default=1_000, help="Random PK updates (default: 1000)")
     p.add_argument("--iters", type=int, default=7, help="Timed iterations per query (default: 7)")
+    p.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1), help="Worker threads")
     p.add_argument("--chunk-rows", type=int, default=4096, help="Vex rows per chunk (default: 4096)")
     p.add_argument("--mode", choices=("memory", "disk"), default="memory", help="Storage mode")
     p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
@@ -750,8 +542,8 @@ def main(argv: list[str] | None = None) -> int:
     duck_ver = getattr(duckdb, "__version__", "not installed") if has_duck else "not installed"
 
     print(
-        f"Vex v1.0 Single-Core Benchmark | mode={args.mode} | rows={args.rows:,} | "
-        f"workers=1 | chunk_rows={args.chunk_rows} | iters={args.iters}"
+        f"Vex {vex.__version__} Benchmark | mode={args.mode} | rows={args.rows:,} | "
+        f"workers={args.workers} | chunk_rows={args.chunk_rows} | iters={args.iters}"
     )
     print(
         f"Env: Python {platform.python_version()} | {platform.machine()} ({os.cpu_count()} CPUs) | "
@@ -759,7 +551,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if np is None:
-        print("[note] NumPy not installed — skipping benchmarks #11 and #12.\n")
+        print("[note] NumPy not installed — skipping benchmark #5.\n")
 
     rows = run_suite(args)
     print(format_markdown_table(rows, has_duckdb=has_duck))
@@ -770,8 +562,7 @@ def main(argv: list[str] | None = None) -> int:
                 "mode": args.mode,
                 "rows": args.rows,
                 "pk_lookups": args.pk_lookups,
-                "pk_updates": args.pk_updates,
-                "workers": 1,
+                "workers": args.workers,
                 "simd_backend": vex.simd_backend(),
                 "python": platform.python_version(),
                 "sqlite": sqlite3.sqlite_version,
@@ -787,3 +578,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

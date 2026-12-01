@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdatomic.h>
 
+#include <stdint.h>
 #include "src/vx_types.h"
 #include "src/vx_owner.h"
 #include "src/vx_arena.h"
@@ -96,6 +97,17 @@ static const vx_simd_ops_t MOCK_SIMD_OPS = {
     .minmax_f64 = vx_simd_scalar_minmax_f64_ref
 };
 
+
+/* Override weak pool hook to verify max_workers == 1 enforces serial bypass */
+typedef void (*vx_test_pool_fn)(void *arg, uint32_t worker_id, uint32_t nworkers);
+static uint32_t g_pool_try_run_calls = 0u;
+bool vx_pool_try_run(vx_pool_t *pool, vx_test_pool_fn fn, void *arg);
+bool vx_pool_try_run(vx_pool_t *pool, vx_test_pool_fn fn, void *arg) {
+    (void)pool;
+    g_pool_try_run_calls++;
+    fn(arg, 0u, 1u);
+    return true;
+}
 
 int main(void) {
     printf("=== Starting V2 Pipeline & ResultCollector Test Suite ===\n");
@@ -194,11 +206,13 @@ int main(void) {
         .err = &err
     };
 
-    /* 3. Execute Pipeline */
+    /* 3. Execute Pipeline (parallel pool allowed) */
     void *sink_gstate = NULL;
-    vx_status_t st = vx_pipeline_execute(&pipe, NULL, &root_ctx, &sink_gstate);
+    vx_pool_t *fake_pool = (vx_pool_t *)(uintptr_t)0x1;
+    vx_status_t st = vx_pipeline_execute(&pipe, fake_pool, &root_ctx, &sink_gstate);
     assert(st == VX_OK);
     assert(sink_gstate != NULL);
+    assert(g_pool_try_run_calls == 1u);
 
     /* 4. Extract Result */
     vx_result_t *res = vx_result_sink_take(sink_gstate);
@@ -241,6 +255,24 @@ int main(void) {
 
     /* Release Result */
     vx_owner_release(&res->hdr);
+
+    /* 6. Verify max_workers == 1 bypasses parallel pool strictly */
+    pipe.max_workers = 1u;
+    void *serial_sink = NULL;
+    st = vx_pipeline_execute(&pipe, fake_pool, &root_ctx, &serial_sink);
+    assert(st == VX_OK);
+    assert(serial_sink != NULL);
+    assert(g_pool_try_run_calls == 1u); /* still 1: pool was bypassed */
+
+    vx_result_t *serial_res = vx_result_sink_take(serial_sink);
+    assert(serial_res != NULL && serial_res->total_rows == 150);
+    vx_vec_t serial_col0;
+    st = vx_result_get_contiguous_col(serial_res, 0, &serial_col0);
+    assert(st == VX_OK);
+    const int64_t *sids = (const int64_t *)serial_col0.data;
+    assert(sids[0] == 50 && sids[49] == 99 && sids[50] == 100 && sids[149] == 199);
+    vx_owner_release(serial_col0.owner);
+    vx_owner_release(&serial_res->hdr);
     vx_owner_release(&root_arena->hdr);
 
     printf("=== All V2 Pipeline & ResultCollector Tests Passed! ===\n");

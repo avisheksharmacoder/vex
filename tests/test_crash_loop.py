@@ -124,7 +124,7 @@ def test_deterministic_crash_recovery(tmp_path: Path, failpoint: str, hit_num: i
     state_file = tmp_path / "state.json"
 
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "python") + ":" + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent) + ":" + env.get("PYTHONPATH", "")
     env["VEX_CRASH_POINT"] = failpoint
     env["VEX_CRASH_HIT"] = str(hit_num)
 

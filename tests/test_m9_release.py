@@ -47,7 +47,7 @@ def test_m9_py_checkpoint_compaction_and_reopen(tmp_path):
 
 def test_m9_py_exclusive_flock_rejection(tmp_path):
     wal = tmp_path / "locked.wal"
-    py_dir = str(Path(__file__).resolve().parent.parent / "python")
+    py_dir = str(Path(__file__).resolve().parent.parent)
 
     with vex.open(str(wal)) as db:
         db.q("table t { id: u64 key }", sync=True)
@@ -84,10 +84,10 @@ def test_m9_py_simd_backend_introspection():
 
 
 def test_m9_py_type_stubs_valid_and_complete():
-    stub_path = Path(__file__).resolve().parent.parent / "python" / "vex.pyi"
-    marker_path = Path(__file__).resolve().parent.parent / "python" / "py.typed"
+    stub_path = Path(__file__).resolve().parent.parent / "vex" / "__init__.pyi"
+    marker_path = Path(__file__).resolve().parent.parent / "vex" / "py.typed"
     assert stub_path.exists()
-    assert marker_path.exists()
+    assert marker_path.exists() and marker_path.stat().st_size == 0
 
     tree = ast.parse(stub_path.read_text(encoding="utf-8"))
     declared = {
@@ -95,6 +95,14 @@ def test_m9_py_type_stubs_valid_and_complete():
         for node in tree.body
         if isinstance(node, (ast.ClassDef, ast.FunctionDef))
     }
-    for sym in ("VexError", "ColumnView", "Result", "Database", "open", "simd_backend"):
+    for sym in (
+        "VexError",
+        "VexConflictError",
+        "ColumnView",
+        "Result",
+        "Transaction",
+        "Database",
+        "open",
+    ):
         assert sym in declared
         assert hasattr(vex, sym)

@@ -31,10 +31,17 @@ typedef struct vx_result_cfg {
     uint32_t           ncols;
     const char *const *col_names;
     const vx_type_t   *col_types;
+    const uint32_t    *table_col_ids; /* optional: maps batch col c -> table col for deferred vecs */
 } vx_result_cfg_t;
 
 /* Transfers ownership of vx_result_t* out of finalized ResultCollector gstate */
 vx_result_t *vx_result_sink_take(void *sink_gstate);
+
+/* Creates an empty 0-col, 0-row refcounted result (DDL/DML/meta empty outputs) */
+vx_result_t *vx_result_create_empty(void);
+
+/* Creates a 1-col, 1-row UTF-8 string result (e.g. `?` explain plans, `tables`/`schema`) */
+vx_result_t *vx_result_create_single_str(const char *col_name, const char *str);
 
 /* Returns a contiguous 1D column vector (zero-copy when nbatches <= 1; lazy stitch otherwise).
  * Caller MUST call vx_owner_release(out_vec->owner) when releasing the view. */

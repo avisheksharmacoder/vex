@@ -1,0 +1,103 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vexdb"
+version = "2.0.0"
+description = "Out-of-core, zero-deserialization columnar database engine with lock-free MVCC and Arrow C Stream interop"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "Vex Contributors" }]
+keywords = ["database", "columnar", "simd", "arrow", "mmap", "free-threading"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 3 - Stable",
+    "Topic :: Database :: Database Engines/Servers",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=18.0"]
+numpy = ["numpy>=2.0"]
+
+[project.scripts]
+vex = "vex.cli:main"
+
+[dependency-groups]
+test = ["pytest>=8.3", "numpy>=2.0"]
+interop = ["pyarrow>=18.0", "polars>=1.20", "duckdb>=1.2"]
+lint = ["mypy>=1.14", "pyright>=1.1.390"]
+
+[tool.setuptools]
+packages = ["vex"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+vex = ["py.typed", "*.pyi", "static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --strict-markers"
+
+# =============================================================================
+# cibuildwheel v4.x Configuration (Linux x86_64/aarch64, macOS arm64/x86_64, Win64)
+# =============================================================================
+[tool.cibuildwheel]
+build-frontend = "uv"
+# cibuildwheel v4 builds cp314t and cp315t natively (no `enable` flag needed)
+build = [
+    "cp311-*",
+    "cp312-*",
+    "cp313-*",
+    "cp314-*",
+    "cp314t-*",
+    "cp315-*",
+    "cp315t-*",
+]
+skip = [
+    "*-win32",
+    "*-win_arm64",
+    "*-manylinux_i686",
+    "*-musllinux_i686",
+]
+test-groups = ["test"]
+test-sources = ["tests", "pyproject.toml"]
+test-command = "python -m pytest tests/test_core.py tests/test_v2_cli.py"
+
+[tool.cibuildwheel.linux]
+archs = ["auto64"] # native x86_64 on ubuntu-24.04, native aarch64 on ubuntu-24.04-arm
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+musllinux-x86_64-image = "musllinux_1_2"
+musllinux-aarch64-image = "musllinux_1_2"
+
+[tool.cibuildwheel.macos]
+archs = ["native"] # arm64 on macos-15, x86_64 on macos-15-intel (no universal2 SIMD clash)
+environment = { MACOSX_DEPLOYMENT_TARGET = "12.0" }
+
+[tool.cibuildwheel.windows]
+archs = ["AMD64"]
+# cibuildwheel v4 runs delvewheel automatically on Windows
+
+# Enforce GIL remains disabled + run 16-thread torture test on all free-threaded wheels
+[[tool.cibuildwheel.overrides]]
+select = "cp3*t-*"
+test-environment = { PYTHON_GIL = "0" }
+test-command = """
+python -c "import sys, vex; assert not sys._is_gil_enabled(), 'vex re-enabled GIL'" && \
+python -m pytest tests/test_core.py tests/test_tsan_313t_torture.py
+"""

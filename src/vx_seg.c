@@ -5,18 +5,22 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "vx_platform_win32.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include "vx_seg.h"
+#include "vx_crc32.h"
 #include "vx_failpoint.h"
 
 _Static_assert(offsetof(vx_seg_footer_t, meta_crc32) == 48, "meta_crc32 offset mismatch");
@@ -25,30 +29,8 @@ _Static_assert(offsetof(vx_seg_footer_t, file_crc32) == 52, "file_crc32 offset m
 #define VX_SEG_IO_BUF_SZ (64u * 1024u)
 
 /* ============================================================================
- * 1. IEEE 802.3 CRC32 & Low-Level I/O Helpers
+ * 1. Low-Level Durable I/O Helpers (CRC32 provided by vx_crc32.c)
  * ============================================================================ */
-static uint32_t       g_crc32_tab[256];
-static pthread_once_t g_crc32_once = PTHREAD_ONCE_INIT;
-
-static void vx_crc32_init_tab(void) {
-    for (uint32_t i = 0; i < 256u; ++i) {
-        uint32_t c = i;
-        for (uint32_t b = 0; b < 8u; ++b) {
-            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        }
-        g_crc32_tab[i] = c;
-    }
-}
-
-uint32_t vx_crc32_update(uint32_t crc, const void *buf, size_t len) {
-    pthread_once(&g_crc32_once, vx_crc32_init_tab);
-    const uint8_t *p = (const uint8_t *)buf;
-    uint32_t       c = crc ^ 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; ++i) {
-        c = g_crc32_tab[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
-    }
-    return c ^ 0xFFFFFFFFu;
-}
 
 static int vx_fdatasync_fd(int fd) {
 #if defined(__linux__)
@@ -159,6 +141,24 @@ typedef struct vx_str_spool {
 static vx_status_t vx_spool_open(vx_str_spool_t *sp, const char *spill_dir) {
     memset(sp, 0, sizeof(*sp));
     sp->fd = -1;
+#if defined(_WIN32)
+    char        dir_buf[PATH_MAX];
+    const char *dir = spill_dir;
+    if (!dir || !dir[0]) {
+        DWORD dn = GetTempPathA((DWORD)sizeof(dir_buf), dir_buf);
+        if (dn == 0 || dn >= sizeof(dir_buf)) return VX_ERR_IO;
+        dir = dir_buf;
+    }
+    size_t dlen    = strlen(dir);
+    bool   has_sep = (dlen > 0u && (dir[dlen - 1u] == '\\' || dir[dlen - 1u] == '/'));
+    char   tmpl[PATH_MAX];
+    int    n = snprintf(tmpl, sizeof(tmpl), has_sep ? "%svxspXXXXXX" : "%s\\vxspXXXXXX", dir);
+    if (n <= 0 || (size_t)n >= sizeof(tmpl)) return VX_ERR_INVALID;
+    if (_mktemp_s(tmpl, sizeof(tmpl)) != 0) return VX_ERR_IO;
+    sp->fd = vx_win32_open(tmpl, _O_RDWR | _O_CREAT | _O_EXCL | _O_TEMPORARY, _S_IREAD | _S_IWRITE);
+    if (sp->fd < 0) return VX_ERR_IO;
+    return VX_OK;
+#else
     const char *dir = (spill_dir && spill_dir[0]) ? spill_dir : "/tmp";
     char        tmpl[512];
     int         n = snprintf(tmpl, sizeof(tmpl), "%s/vex_strspool_XXXXXX", dir);
@@ -166,8 +166,9 @@ static vx_status_t vx_spool_open(vx_str_spool_t *sp, const char *spill_dir) {
 
     sp->fd = mkstemp(tmpl);
     if (sp->fd < 0) return VX_ERR_IO;
-    (void)unlink(tmpl); /* OS reclaims automatically on close or crash */
+    (void)vx_unlink(tmpl); /* OS reclaims automatically on close or crash */
     return VX_OK;
+#endif
 }
 
 static void vx_spool_close(vx_str_spool_t *sp) {
@@ -412,7 +413,7 @@ vx_status_t vx_seg_write(const char *final_path, const vx_seg_write_cfg_t *cfg,
     uint32_t             *bloom_blks = NULL;
     vx_seg_pk_slot_t     *rh_slots   = NULL;
 
-    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    fd = vx_open_bin(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { st = VX_ERR_IO; goto cleanup; }
 
     if (has_str && total_rows > 0) {
@@ -578,7 +579,7 @@ vx_status_t vx_seg_write(const char *final_path, const vx_seg_write_cfg_t *cfg,
     if (spool_open && spool.nbufs > 0) {
         st = vx_spool_flush(&spool);
         if (st != VX_OK) goto cleanup;
-        if (lseek(spool.fd, 0, SEEK_SET) != 0) { st = VX_ERR_IO; goto cleanup; }
+        if (vx_lseek64(spool.fd, 0, SEEK_SET) != 0) { st = VX_ERR_IO; goto cleanup; }
 
         n_strbufs = spool.nbufs;
         str_dir   = (vx_seg_strbuf_desc_t *)calloc(n_strbufs, sizeof(*str_dir));
@@ -745,7 +746,7 @@ vx_status_t vx_seg_write(const char *final_path, const vx_seg_write_cfg_t *cfg,
     fd = -1;
 
     VX_FAILPOINT("seg_pre_rename");
-    if (rename(tmp_path, final_path) != 0) { st = VX_ERR_IO; goto cleanup; }
+    if (vx_rename_atomic(tmp_path, final_path) != 0) { st = VX_ERR_IO; goto cleanup; }
 
     if (out_info) {
         out_info->nrows      = total_rows;
@@ -758,7 +759,7 @@ vx_status_t vx_seg_write(const char *final_path, const vx_seg_write_cfg_t *cfg,
 
 cleanup:
     if (fd >= 0) close(fd);
-    if (st != VX_OK && tmp_path) (void)unlink(tmp_path);
+    if (st != VX_OK && tmp_path) (void)vx_unlink(tmp_path);
     if (spool_open) vx_spool_close(&spool);
     free(tmp_path);
     free(col_dir);
@@ -828,7 +829,7 @@ static void vx_seg_destroy(vx_owner_t *owner) {
 
     if (seg->file_path) {
         if (atomic_load_explicit(&seg->unlink_on_destroy, memory_order_acquire)) {
-            (void)unlink(seg->file_path);
+            (void)vx_unlink(seg->file_path);
         }
         free(seg->file_path);
     }
@@ -839,11 +840,11 @@ vx_status_t vx_seg_open(const char *path, vx_seg_t **out_seg) {
     if (!path || !out_seg) return VX_ERR_INVALID;
     *out_seg = NULL;
 
-    int fd = open(path, O_RDONLY);
+    int fd = vx_open_bin(path, O_RDONLY, 0644);
     if (fd < 0) return VX_ERR_IO;
 
-    struct stat st_buf;
-    if (fstat(fd, &st_buf) != 0) { close(fd); return VX_ERR_IO; }
+    vx_stat_t st_buf;
+    if (vx_fstat64(fd, &st_buf) != 0) { close(fd); return VX_ERR_IO; }
 
     const uint64_t file_size = (uint64_t)st_buf.st_size;
     if (st_buf.st_size < 0 || file_size < sizeof(vx_seg_hdr_t) + sizeof(vx_seg_footer_t)) {

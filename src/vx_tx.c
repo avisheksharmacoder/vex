@@ -5,14 +5,18 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "vx_platform_win32.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/uio.h>
 #include <unistd.h>
+#endif
 
 #include "vx_tx.h"
+#include "vx_wal.h"
 #include "vx_failpoint.h"
 
 extern uint32_t vx_crc32_update(uint32_t crc, const void *buf, size_t len);
@@ -54,7 +58,7 @@ vx_status_t vx_wal_append_frame(int wal_fd, uint64_t lsn, uint32_t op_type,
     if (payload_len > VX_TX_MAX_BATCH_BYTES) return VX_ERR_OOM;
 
     /* Snapshot exact file end so partial-write errors can truncate cleanly */
-    off_t saved_off = lseek(wal_fd, 0, SEEK_END);
+    int64_t saved_off = (int64_t)vx_lseek64(wal_fd, 0, SEEK_END);
     if (saved_off < 0) return VX_ERR_IO;
 
     vx_wal_rec_hdr_t hdr;
@@ -93,9 +97,9 @@ vx_status_t vx_wal_append_frame(int wal_fd, uint64_t lsn, uint32_t op_type,
         ssize_t n = writev(wal_fd, iov, iovcnt);
         if (n < 0) {
             if (errno == EINTR) continue;
-            int trc = ftruncate(wal_fd, saved_off);
+            int trc = vx_ftruncate64(wal_fd, saved_off);
             (void)trc;
-            (void)lseek(wal_fd, saved_off, SEEK_SET);
+            (void)vx_lseek64(wal_fd, saved_off, SEEK_SET);
             return VX_ERR_IO;
         }
         size_t adv = (size_t)n;
@@ -114,9 +118,9 @@ vx_status_t vx_wal_append_frame(int wal_fd, uint64_t lsn, uint32_t op_type,
     }
 
     if (sync_disk && vx_tx_fdatasync(wal_fd) != 0) {
-        int trc = ftruncate(wal_fd, saved_off);
+        int trc = vx_ftruncate64(wal_fd, saved_off);
         (void)trc;
-        (void)lseek(wal_fd, saved_off, SEEK_SET);
+        (void)vx_lseek64(wal_fd, saved_off, SEEK_SET);
         return VX_ERR_IO;
     }
     return VX_OK;
@@ -275,7 +279,7 @@ static vx_status_t vx_tx_apply_batch_payload(void *db_ctx, const vx_tx_db_ops_t 
  * 3. Transaction Lifecycle (Begin, RYOW Read, Stage, Commit, Rollback)
  * ============================================================================ */
 vx_status_t vx_tx_begin(void *db_ctx, const vx_tx_db_ops_t *ops, pthread_mutex_t *write_mu,
-                        int wal_fd, bool wal_sync, uint64_t tx_id, vx_tx_t **out_tx) {
+                        struct vx_wal_mgr *wal, uint64_t tx_id, vx_tx_t **out_tx) {
     if (!db_ctx || !ops || !write_mu || !out_tx) return VX_ERR_INVALID;
     *out_tx = NULL;
 
@@ -303,8 +307,7 @@ vx_status_t vx_tx_begin(void *db_ctx, const vx_tx_db_ops_t *ops, pthread_mutex_t
     tx->db_ctx   = db_ctx;
     tx->ops      = ops;
     tx->write_mu = write_mu;
-    tx->wal_fd   = wal_fd;
-    tx->wal_sync = wal_sync;
+    tx->wal      = wal;
     tx->tx_id    = tx_id;
     tx->state    = VX_TX_ACTIVE;
 
@@ -448,9 +451,9 @@ vx_status_t vx_tx_commit(vx_tx_t *tx, uint64_t *out_commit_lsn) {
     uint64_t commit_lsn = 0;
     if (st == VX_OK) {
         commit_lsn = tx->ops->next_lsn(tx->db_ctx);
-        if (tx->wal_fd >= 0) {
-            st = vx_wal_append_frame(tx->wal_fd, commit_lsn, VX_WAL_OP_TX_BATCH,
-                                     tx->batch_buf, (uint32_t)tx->batch_len, tx->wal_sync);
+        if (tx->wal) {
+            st = vx_wal_mgr_append(tx->wal, commit_lsn, VX_WAL_OP_TX_BATCH,
+                                   tx->batch_buf, (uint32_t)tx->batch_len);
         }
     }
 
